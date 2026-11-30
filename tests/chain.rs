@@ -322,6 +322,37 @@ fn a_removed_pinned_tab_goes_to_the_archive_and_can_be_brought_back() {
 }
 
 #[test]
+fn a_record_that_no_longer_fits_in_the_archive_is_marked_as_left_out() {
+    let (chain, server) = chain(1);
+    let (secret, dir) = (demo::DEMO_SECRET.to_string(), dir("full"));
+    refresh(server.clone(), secret.clone(), dir.clone()).unwrap();
+    // As many records as the chain holds, written by a newer desktop.
+    let entries: Vec<serde_json::Value> = (0..2000)
+        .map(|n| {
+            serde_json::json!({
+                "tab": {"id": format!("t{n:04}"), "url": "https://example.net/", "title": "t",
+                        "custom_title": false, "unread": false},
+                "space_id": "space-work",
+                "archived_at": 5,
+            })
+        })
+        .collect();
+    let full = serde_json::json!({"version": 1, "entries": entries, "later": "kept"});
+    chain.write("archive", &full.to_string());
+
+    remove(dir.clone(), "pin-2".into()).unwrap();
+    exchange(server, secret, phone(), vec![], dir).unwrap();
+    let held: serde_json::Value = serde_json::from_str(&chain.read("archive").unwrap()).unwrap();
+    let entries = held["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2000);
+    assert_eq!(entries[0]["tab"]["id"], "t0001", "the oldest made room");
+    assert_eq!(entries[1999]["tab"]["id"], "pin-2");
+    // Without the mark a desktop would take `t0000` as removed.
+    assert_eq!(held["left_out_before"], serde_json::json!([5, "t0001"]));
+    assert_eq!(held["later"], "kept");
+}
+
+#[test]
 fn while_the_phone_cannot_write_the_sidebar_a_desktop_is_asked() {
     let (chain, server) = chain(1);
     let (secret, dir) = (demo::DEMO_SECRET.to_string(), dir("fallback"));

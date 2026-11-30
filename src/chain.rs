@@ -381,7 +381,10 @@ pub fn write_changes(server: &str, secret: &str, dir: &Path) -> Result<(), SyncE
         for edit in &pending {
             edits::apply_both(&mut snapshot, &mut held.entries, &edit.change, edit.made_at);
         }
-        held.entries = archive::newest(std::mem::take(&mut held.entries), archive::SYNCED_MOST);
+        // As a desktop writes it: a record that no longer fits is marked as
+        // left out, so no device takes it as removed.
+        let entries = archive::newest(std::mem::take(&mut held.entries), archive::SYNCED_MOST);
+        let held = Archive::to_write(Some(held), entries);
         let mut versions = (at, archived_at);
         if snapshot != before.0 {
             if !write(server, &keys, SIDEBAR, at, &snapshot)? {

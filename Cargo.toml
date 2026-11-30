@@ -23,9 +23,9 @@ required-features = ["bindgen"]
 bindgen = ["uniffi/cli"]
 
 [dependencies]
-# The head of magnetite#414 (the sidebar merges, unknown fields are kept, the
-# archive syncs), until a release has it: then its tag.
-magnetite-core = { git = "https://github.com/magnetite-browser/magnetite", rev = "63ec43669497a786674d5369e1f53d8a14833570" }
+# From this release on the sidebar merges, unknown fields are kept and the
+# archive syncs.
+magnetite-core = { git = "https://github.com/magnetite-browser/magnetite", tag = "v0.0.21" }
 magnetite-sync-proto = { git = "https://github.com/magnetite-browser/magnetite-sync", tag = "v0.1.0" }
 uniffi = "0.32"
 ureq = "3"
