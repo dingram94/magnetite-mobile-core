@@ -6,8 +6,9 @@ mod demo;
 use std::net::TcpListener;
 
 use magnetite_mobile_core::{
-    Device, DeviceTab, RowItem, Sidebar, SyncError, add_favorite, cached, cached_archive, exchange,
-    forget_archived, join, new_space, pin, refresh, refresh_archive, remove, rename, restore,
+    Device, DeviceTab, RowItem, Sidebar, SyncError, add_favorite, archive_closed, cached,
+    cached_archive, exchange, forget_archived, join, new_space, pin, refresh, refresh_archive,
+    remove, rename, restore,
 };
 use magnetite_sync_proto::SyncCode;
 
@@ -358,6 +359,85 @@ fn a_tab_that_moves_is_never_in_neither_when_another_device_writes_first() {
         assert_eq!(times, 1);
         assert_eq!(listed_edits(&chain), 0, "nothing left for a desktop");
     }
+}
+
+#[test]
+fn a_tab_closed_on_the_phone_can_be_brought_back_on_another_device() {
+    let (chain, server) = chain(1);
+    let (secret, dir) = (demo::DEMO_SECRET.to_string(), dir("closed"));
+    refresh(server.clone(), secret.clone(), dir.clone()).unwrap();
+    let close = |space: &str, id: &str| {
+        archive_closed(
+            dir.clone(),
+            space.into(),
+            id.into(),
+            format!("https://example.org/{id}"),
+            id.into(),
+        )
+        .unwrap()
+    };
+
+    // In the archive at once, with its space, and in the chain's after a sync.
+    let archived = close("space-work", "mine");
+    assert_eq!(
+        (archived[0].id.as_str(), archived[0].space.as_deref()),
+        ("mine", Some("Work"))
+    );
+    // Not of a space the chain does not have, as the phone's private one.
+    assert_eq!(close("phone-private", "secret").len(), 1);
+    exchange(server.clone(), secret.clone(), phone(), vec![], dir.clone()).unwrap();
+    let held: serde_json::Value = serde_json::from_str(&chain.read("archive").unwrap()).unwrap();
+    assert_eq!(held["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(held["entries"][0]["tab"]["id"], "mine");
+    assert_eq!(held["entries"][0]["tab"]["url"], "https://example.org/mine");
+    assert_eq!(held["entries"][0]["space_id"], "space-work");
+    assert!(!chain.read("archive").unwrap().contains("secret"));
+    assert_eq!(listed_edits(&chain), 0, "nothing left for a desktop");
+
+    // Brought back, as any device does it: a Today tab of its space.
+    let shown = restore(dir.clone(), "mine".into()).unwrap().unwrap();
+    assert_eq!(shown.spaces[1].today[0].id, "mine");
+    exchange(server, secret, phone(), vec![], dir.clone()).unwrap();
+    assert_eq!(places(&chain, "mine"), (true, false));
+    assert!(cached_archive(dir).is_empty());
+}
+
+#[test]
+fn only_web_pages_are_archived() {
+    let dir = dir("closed-web");
+    let closed = archive_closed(
+        dir,
+        "space-work".into(),
+        "t".into(),
+        "file:///etc/hosts".into(),
+        "t".into(),
+    );
+    assert!(matches!(closed, Err(SyncError::Address { .. })));
+}
+
+#[test]
+fn a_closed_tab_is_never_listed_for_the_other_devices() {
+    let (chain, server) = chain(1);
+    let (secret, dir) = (demo::DEMO_SECRET.to_string(), dir("closed-unlisted"));
+    refresh(server.clone(), secret.clone(), dir.clone()).unwrap();
+    // The phone cannot write the chain (a newer desktop's format): its
+    // changes wait.
+    let mut newer = held_sidebar(&chain);
+    newer["version"] = 2.into();
+    chain.write("sidebar", &newer.to_string());
+
+    for (space, id) in [("space-work", "mine"), ("phone-private", "secret")] {
+        let url = format!("https://closed.example/{id}");
+        archive_closed(dir.clone(), space.into(), id.into(), url, id.into()).unwrap();
+    }
+    exchange(server, secret, phone(), vec![tab("open")], dir.clone()).unwrap();
+    // Waiting for the phone to write it, and not listed: no desktop makes it.
+    assert_eq!(cached_archive(dir.clone())[0].id, "mine");
+    let listed = chain.read("devices").unwrap();
+    assert!(listed.contains("example.org/open") && !listed.contains("closed.example"));
+    // A tab of the private space is not even kept on the phone.
+    let kept = std::fs::read_to_string(std::path::Path::new(&dir).join("edits.json")).unwrap();
+    assert!(kept.contains("closed.example/mine") && !kept.contains("secret"));
 }
 
 #[test]

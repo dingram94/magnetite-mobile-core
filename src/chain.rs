@@ -98,6 +98,15 @@ fn shown(dir: &Path, mut kept: Kept) -> Sidebar {
     view::sidebar(&kept.snapshot, kept.version, &waiting)
 }
 
+/// Whether a tab closed in `space` leaves a record (`edits::archives`), as
+/// the sidebar last read tells with this phone's edits on top.
+pub fn archives(dir: &Path, space: &str) -> bool {
+    kept(dir).is_some_and(|mut kept| {
+        edits::overlay(dir, &mut kept.snapshot);
+        edits::archives(&kept.snapshot, space)
+    })
+}
+
 /// The archive last read with this phone's edits on top, newest first.
 pub fn cached_archive(dir: &Path) -> Vec<Archived> {
     let Some(mut kept) = kept(dir) else {

@@ -228,6 +228,36 @@ pub fn forget_archived(dir: String, item: String) -> Result<Vec<Archived>, SyncE
     Ok(chain::cached_archive(dir))
 }
 
+/// Tab `id`, closed on this phone, goes to the chain's archive, so another
+/// device can bring it back: `space` is the space it was open in. Not for a
+/// tab of the phone's private space, nor for one that shows a sidebar item,
+/// which stays. A space the chain does not have, or one whose profile keeps
+/// nothing, leaves no record. Returns the archive with it.
+#[uniffi::export]
+pub fn archive_closed(
+    dir: String,
+    space: String,
+    id: String,
+    url: String,
+    title: String,
+) -> Result<Vec<Archived>, SyncError> {
+    let (dir, url) = (Path::new(&dir), web_address(&url)?);
+    // Decided before the tab is kept, not only when it is written: a tab
+    // that leaves no record is never stored on this phone.
+    if chain::archives(dir, &space) {
+        edits::propose(
+            dir,
+            edits::Change::Close {
+                space,
+                item: id,
+                url,
+                title,
+            },
+        )?;
+    }
+    Ok(chain::cached_archive(dir))
+}
+
 fn change(dir: &str, change: edits::Change) -> Result<Option<Sidebar>, SyncError> {
     let dir = Path::new(dir);
     edits::propose(dir, change)?;

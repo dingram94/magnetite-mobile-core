@@ -1,7 +1,7 @@
 //! The chain's `devices` collection: per device the tabs open on it, the
 //! tabs of other devices it took over, and those of a phone's edits to the
-//! sidebar (`edits`) it could not write itself, with the ids of those a
-//! desktop applied.
+//! sidebar (`edits`) it could not write itself, but closed tabs, with the
+//! ids of those a desktop applied.
 //!
 //! Every device changes only its own entry and writes the collection as the
 //! version after the one it read; when another device wrote first, it reads
@@ -156,8 +156,11 @@ pub fn exchange(
         // changed there since. What does not go through stays listed, for a
         // desktop to make.
         crate::chain::write_changes(server, secret, dir).ok();
+        // Not a closed tab: no desktop makes that change, and its page's
+        // address goes to the chain's archive only, when the chain takes it.
         let edits: Vec<serde_json::Value> = edits::pending(dir)?
             .iter()
+            .filter(|e| !matches!(e.change, edits::Change::Close { .. }))
             .filter_map(|e| serde_json::to_value(e).ok())
             .collect();
 

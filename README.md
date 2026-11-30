@@ -12,7 +12,10 @@ rename, remove) and to the archive (bring a closed tab back, remove one for
 good) are shown at once, marked as waiting, and written into the chain by
 the phone itself: it reads the newest sidebar and archive, makes its changes
 in them and writes them as the next versions. A removed pinned tab or
-favorite goes to the archive, where every device of the chain finds it.
+favorite goes to the archive, and so does a tab closed on the phone
+(`archive_closed`), where every device of the chain finds it and can bring
+it back. Tabs of the phone's private space, and of a space whose profile
+keeps nothing, close without a record.
 
 This needs desktops that merge a sidebar that arrives with their own
 changes ([magnetite#412](https://github.com/magnetite-browser/magnetite/pull/412));
