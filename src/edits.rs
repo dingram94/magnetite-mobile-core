@@ -79,6 +79,14 @@ pub enum Change {
     Restore { item: String },
     /// An archived tab is removed from the archive for good. As `Restore`.
     Forget { item: String },
+    /// A tab `item` closed on this phone, which was open in `space`, goes
+    /// to the archive. As `Restore`.
+    Close {
+        space: String,
+        item: String,
+        url: String,
+        title: String,
+    },
 }
 
 impl Change {
@@ -91,7 +99,8 @@ impl Change {
             | Change::Rename { item, .. }
             | Change::Remove { item }
             | Change::Restore { item }
-            | Change::Forget { item } => item,
+            | Change::Forget { item }
+            | Change::Close { item, .. } => item,
         }
     }
 }
@@ -314,6 +323,34 @@ pub fn apply_both(
             archive.retain(|e| &e.tab.id != item);
             None
         }
+        Change::Close {
+            space,
+            item,
+            url,
+            title,
+        } => {
+            // Only of a space the chain has, and never of one whose profile
+            // keeps nothing: its tabs close without a record.
+            let home = snapshot.spaces.iter().find(|s| &s.id == space)?;
+            let keeps_nothing =
+                |p: &magnetite_core::Profile| p.id == home.profile_id && p.ephemeral;
+            if snapshot.profiles.iter().any(keeps_nothing) {
+                return None;
+            }
+            // Made already, or brought back by another device since.
+            if archive.iter().any(|e| &e.tab.id == item)
+                || snapshot.all_tabs().any(|t| &t.id == item)
+            {
+                return None;
+            }
+            archive.push(ArchivedTab {
+                tab: TabItem::new(item, url, title),
+                space_id: space.clone(),
+                archived_at: at,
+                other: Other::new(),
+            });
+            None
+        }
         Change::Pin {
             space,
             item: id,
@@ -421,8 +458,8 @@ fn shows(snapshot: &SidebarSnapshot, change: &Change) -> bool {
         // addition too. A rename of something gone meanwhile expires.
         Change::Rename { item, title } => title_of(snapshot, item) == Some(title.as_str()),
         Change::Remove { item } => !find_tab(snapshot, item),
-        // No desktop makes these two; nothing of them is ever left to show.
-        Change::Restore { .. } | Change::Forget { .. } => true,
+        // No desktop makes these; nothing of them is ever left to show.
+        Change::Restore { .. } | Change::Forget { .. } | Change::Close { .. } => true,
     }
 }
 
