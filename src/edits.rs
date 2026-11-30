@@ -11,12 +11,14 @@
 //! While that write does not go through (the chain holds data this version
 //! cannot read, other devices keep writing first), the changes stay listed
 //! in the phone's entry of the `devices` collection (`devices::exchange`),
-//! as before phones wrote the sidebar: a desktop makes those it knows in
-//! its own sidebar, syncs it, and puts the edit's id into its entry's
-//! `applied`. Once the phone sees that, it stops listing the edit and no
-//! longer writes it itself (the desktop may have changed the item again
-//! since), and drops it when the sidebar it reads shows the change, with the
-//! earlier edits of the same item, or a week after the desktop said so.
+//! as before phones wrote the sidebar (all but a closed tab, which no
+//! desktop makes and which carries the page's address): a desktop makes
+//! those it knows in its own sidebar, syncs it, and puts the edit's id into
+//! its entry's `applied`. Once the phone sees that, it stops listing the
+//! edit and no longer writes it itself (the desktop may have changed the
+//! item again since), and drops it when the sidebar it reads shows the
+//! change, with the earlier edits of the same item, or a week after the
+//! desktop said so.
 //!
 //! Every change can be made twice without harm: one that adds something
 //! carries the new item's id, so whoever makes it again finds the item
@@ -80,7 +82,7 @@ pub enum Change {
     /// An archived tab is removed from the archive for good. As `Restore`.
     Forget { item: String },
     /// A tab `item` closed on this phone, which was open in `space`, goes
-    /// to the archive. As `Restore`.
+    /// to the archive. As `Restore`, and never listed for a desktop.
     Close {
         space: String,
         item: String,
@@ -329,12 +331,7 @@ pub fn apply_both(
             url,
             title,
         } => {
-            // Only of a space the chain has, and never of one whose profile
-            // keeps nothing: its tabs close without a record.
-            let home = snapshot.spaces.iter().find(|s| &s.id == space)?;
-            let keeps_nothing =
-                |p: &magnetite_core::Profile| p.id == home.profile_id && p.ephemeral;
-            if snapshot.profiles.iter().any(keeps_nothing) {
+            if !archives(snapshot, space) {
                 return None;
             }
             // Made already, or brought back by another device since.
@@ -446,6 +443,16 @@ pub fn apply_both(
             None
         }
     }
+}
+
+/// Whether a tab closed in `space` leaves a record: only one of a space the
+/// sidebar has (not the phone's private one), and never one whose profile
+/// keeps nothing.
+pub fn archives(snapshot: &SidebarSnapshot, space: &str) -> bool {
+    let Some(home) = snapshot.spaces.iter().find(|s| s.id == space) else {
+        return false;
+    };
+    !(snapshot.profiles.iter()).any(|p| p.id == home.profile_id && p.ephemeral)
 }
 
 /// Whether `snapshot` shows `change` made.

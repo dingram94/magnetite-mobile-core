@@ -416,6 +416,31 @@ fn only_web_pages_are_archived() {
 }
 
 #[test]
+fn a_closed_tab_is_never_listed_for_the_other_devices() {
+    let (chain, server) = chain(1);
+    let (secret, dir) = (demo::DEMO_SECRET.to_string(), dir("closed-unlisted"));
+    refresh(server.clone(), secret.clone(), dir.clone()).unwrap();
+    // The phone cannot write the chain (a newer desktop's format): its
+    // changes wait.
+    let mut newer = held_sidebar(&chain);
+    newer["version"] = 2.into();
+    chain.write("sidebar", &newer.to_string());
+
+    for (space, id) in [("space-work", "mine"), ("phone-private", "secret")] {
+        let url = format!("https://closed.example/{id}");
+        archive_closed(dir.clone(), space.into(), id.into(), url, id.into()).unwrap();
+    }
+    exchange(server, secret, phone(), vec![tab("open")], dir.clone()).unwrap();
+    // Waiting for the phone to write it, and not listed: no desktop makes it.
+    assert_eq!(cached_archive(dir.clone())[0].id, "mine");
+    let listed = chain.read("devices").unwrap();
+    assert!(listed.contains("example.org/open") && !listed.contains("closed.example"));
+    // A tab of the private space is not even kept on the phone.
+    let kept = std::fs::read_to_string(std::path::Path::new(&dir).join("edits.json")).unwrap();
+    assert!(kept.contains("closed.example/mine") && !kept.contains("secret"));
+}
+
+#[test]
 fn a_record_that_no_longer_fits_in_the_archive_is_marked_as_left_out() {
     let (chain, server) = chain(1);
     let (secret, dir) = (demo::DEMO_SECRET.to_string(), dir("full"));

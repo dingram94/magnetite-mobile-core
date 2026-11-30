@@ -242,15 +242,19 @@ pub fn archive_closed(
     title: String,
 ) -> Result<Vec<Archived>, SyncError> {
     let (dir, url) = (Path::new(&dir), web_address(&url)?);
-    edits::propose(
-        dir,
-        edits::Change::Close {
-            space,
-            item: id,
-            url,
-            title,
-        },
-    )?;
+    // Decided before the tab is kept, not only when it is written: a tab
+    // that leaves no record is never stored on this phone.
+    if chain::archives(dir, &space) {
+        edits::propose(
+            dir,
+            edits::Change::Close {
+                space,
+                item: id,
+                url,
+                title,
+            },
+        )?;
+    }
     Ok(chain::cached_archive(dir))
 }
 
