@@ -2,12 +2,13 @@
 //! changes into them (`write_changes`). The requests are the desktop's
 //! (`crates/app/src/sync.rs` in magnetite).
 
+use std::collections::HashSet;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use magnetite_core::SidebarSnapshot;
-use magnetite_core::archive::{self, Archive};
+use magnetite_core::archive::{self, Archive, ArchivedTab};
 use magnetite_sync_proto::{ChainKeys, CollectionResponse, PutCollectionRequest, SyncCode};
 use serde::{Deserialize, Serialize};
 
@@ -328,6 +329,13 @@ fn write<T: Serialize>(
     }
 }
 
+/// `chain`'s archive with the records `entries`, as a desktop writes it: a
+/// record that no longer fits is marked as left out, so no device takes it
+/// as removed.
+fn archive_to_write(chain: Archive, entries: Vec<ArchivedTab>) -> Archive {
+    Archive::to_write(Some(chain), archive::newest(entries, archive::SYNCED_MOST))
+}
+
 /// A sidebar or archive in a newer format than this version knows must not
 /// be written over: it would go back as the older one.
 fn newer_format() -> SyncError {
@@ -381,11 +389,26 @@ pub fn write_changes(server: &str, secret: &str, dir: &Path) -> Result<(), SyncE
         for edit in &pending {
             edits::apply_both(&mut snapshot, &mut held.entries, &edit.change, edit.made_at);
         }
-        // As a desktop writes it: a record that no longer fits is marked as
-        // left out, so no device takes it as removed.
-        let entries = archive::newest(std::mem::take(&mut held.entries), archive::SYNCED_MOST);
-        let held = Archive::to_write(Some(held), entries);
+        // A tab that moves is written where it goes before it is taken from
+        // where it was, so a write that does not go through leaves it in
+        // both and never in neither: the archive with the records added,
+        // then the sidebar, then the archive without the records removed.
+        // Reading again makes what is left: every change is made only once.
+        let had: HashSet<_> = before.1.iter().map(ArchivedTab::key).collect();
+        let added = (held.entries.iter()).filter(|e| !had.contains(&e.key()));
+        let with_added: Vec<ArchivedTab> = before.1.iter().chain(added).cloned().collect();
+        let entries = std::mem::take(&mut held.entries);
         let mut versions = (at, archived_at);
+        // What the chain's archive holds now.
+        let mut wrote = before.1.clone();
+        if with_added.len() != before.1.len() {
+            held = archive_to_write(held, with_added);
+            if !write(server, &keys, ARCHIVE, versions.1, &held)? {
+                continue;
+            }
+            versions.1 += 1;
+            wrote.clone_from(&held.entries);
+        }
         if snapshot != before.0 {
             if !write(server, &keys, SIDEBAR, at, &snapshot)? {
                 continue;
@@ -400,9 +423,9 @@ pub fn write_changes(server: &str, secret: &str, dir: &Path) -> Result<(), SyncE
             },
         )
         .map_err(|e| storage(&e))?;
-        if held.entries != before.1 {
-            // The sidebar is written: read again makes the rest only.
-            if !write(server, &keys, ARCHIVE, archived_at, &held)? {
+        held = archive_to_write(held, entries);
+        if held.entries != wrote {
+            if !write(server, &keys, ARCHIVE, versions.1, &held)? {
                 continue;
             }
             versions.1 += 1;

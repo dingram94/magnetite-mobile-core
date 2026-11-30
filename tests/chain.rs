@@ -321,6 +321,45 @@ fn a_removed_pinned_tab_goes_to_the_archive_and_can_be_brought_back() {
     assert_eq!(held["entries"].as_array().unwrap().len(), 0);
 }
 
+/// Where the tab `id` is in the chain: (in the sidebar, in the archive).
+fn places(chain: &demo::Demo, id: &str) -> (bool, bool) {
+    let id = format!("\"{id}\"");
+    let has = |name: &str| chain.read(name).is_some_and(|held| held.contains(&id));
+    (has("sidebar"), has("archive"))
+}
+
+#[test]
+fn a_tab_that_moves_is_never_in_neither_when_another_device_writes_first() {
+    for first in ["archive", "sidebar"] {
+        let (chain, server) = chain(1);
+        let (secret, dir) = (
+            demo::DEMO_SECRET.to_string(),
+            dir(&format!("first-{first}")),
+        );
+        refresh(server.clone(), secret.clone(), dir.clone()).unwrap();
+        let sync = || exchange(server.clone(), secret.clone(), phone(), vec![], dir.clone());
+
+        // Removed: in the archive, whichever write another device was
+        // first for.
+        remove(dir.clone(), "pin-2".into()).unwrap();
+        chain.write_first(first);
+        sync().unwrap();
+        assert_eq!(places(&chain, "pin-2"), (false, true), "{first} first");
+
+        // Brought back: a Today tab again, once, and out of the archive.
+        restore(dir.clone(), "pin-2".into()).unwrap();
+        chain.write_first(first);
+        sync().unwrap();
+        assert_eq!(places(&chain, "pin-2"), (true, false), "{first} first");
+        let today = &held_sidebar(&chain)["spaces"][0]["today"];
+        let times = (today.as_array().unwrap().iter())
+            .filter(|t| t["id"] == "pin-2")
+            .count();
+        assert_eq!(times, 1);
+        assert_eq!(listed_edits(&chain), 0, "nothing left for a desktop");
+    }
+}
+
 #[test]
 fn a_record_that_no_longer_fits_in_the_archive_is_marked_as_left_out() {
     let (chain, server) = chain(1);

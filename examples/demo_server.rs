@@ -79,6 +79,9 @@ pub const SIDEBAR: &str = r#"{
 pub struct Demo {
     keys: Arc<ChainKeys>,
     held: Arc<Mutex<HashMap<String, CollectionResponse>>>,
+    /// The collection another device writes just before the next write of
+    /// it arrives (`write_first`).
+    first: Arc<Mutex<Option<String>>>,
 }
 
 #[allow(dead_code)]
@@ -92,6 +95,7 @@ impl Demo {
                     .keys(),
             ),
             held: Arc::default(),
+            first: Arc::default(),
         };
         demo.hold("sidebar", version, SIDEBAR);
         demo
@@ -116,6 +120,12 @@ impl Demo {
         let c = held.get(&id)?;
         let plain = self.keys.open(&id, c.version, &c.sealed()).ok()?;
         String::from_utf8(plain).ok()
+    }
+
+    /// Another device writes collection `name` first, once: the next write
+    /// of it that arrives is refused, as the collection is a version on.
+    pub fn write_first(&self, name: &str) {
+        *self.first.lock().unwrap() = Some(name.into());
     }
 
     /// Write `plain` as the next version of collection `name`, as another
@@ -283,6 +293,16 @@ impl Demo {
         let Some(id) = path.strip_prefix("/v2/collections/") else {
             return ("404 Not Found", String::new());
         };
+        if method == "PUT" {
+            let first =
+                (self.first.lock().unwrap()).take_if(|name| self.keys.collection_id(name) == id);
+            if let Some(name) = first {
+                let plain =
+                    (self.read(&name)).unwrap_or_else(|| r#"{"version":1,"entries":[]}"#.into());
+                self.write(&name, &plain);
+                return ("409 Conflict", String::new());
+            }
+        }
         let mut held = self.held.lock().unwrap();
         match method {
             "GET" => match held.get(id) {
