@@ -159,6 +159,11 @@ pub enum Change {
     /// Bookmark `item` goes, for good: a bookmark leaves no record. As
     /// `Restore`.
     RemoveBookmark { item: String },
+    /// Folder `item` of a pinned tree goes; what is in it stays where the
+    /// folder was, as when a desktop deletes one. Not a smart folder: what
+    /// that one lists is its service's, and only a desktop can let it go.
+    /// As `Restore`.
+    RemoveFolder { item: String },
 }
 
 impl Change {
@@ -181,7 +186,8 @@ impl Change {
             | Change::NewFolder { item, .. }
             | Change::MovePinned { item, .. }
             | Change::Bookmark { item, .. }
-            | Change::RemoveBookmark { item } => item,
+            | Change::RemoveBookmark { item }
+            | Change::RemoveFolder { item } => item,
         }
     }
 }
@@ -676,6 +682,16 @@ pub fn apply_both(
             }
             None
         }
+        Change::RemoveFolder { item } => {
+            let space =
+                (snapshot.spaces.iter_mut()).find(|s| in_tree(&s.pinned, item).is_some())?;
+            let at = in_tree(&space.pinned, item)?;
+            if !at.is_folder || at.smart || at.in_smart {
+                return None;
+            }
+            magnetite_core::sidebar::dissolve_folder(&mut space.pinned, item);
+            None
+        }
     }
 }
 
@@ -806,7 +822,8 @@ fn shows(snapshot: &SidebarSnapshot, change: &Change) -> bool {
         | Change::NewFolder { .. }
         | Change::MovePinned { .. }
         | Change::Bookmark { .. }
-        | Change::RemoveBookmark { .. } => true,
+        | Change::RemoveBookmark { .. }
+        | Change::RemoveFolder { .. } => true,
     }
 }
 
@@ -1245,6 +1262,23 @@ mod tests {
             parts.join(" ")
         }
         of(&s.spaces[0].pinned)
+    }
+
+    #[test]
+    fn a_removed_folder_leaves_what_it_held_where_it_was() {
+        let mut s = snapshot();
+        // Folder "d" holds "t1"; "t2" follows it.
+        let before = outline(&s.spaces[0].pinned);
+        assert_eq!(before[0], (0, "d".to_string()));
+        apply(&mut s, &Change::RemoveFolder { item: "d".into() });
+        let after = outline(&s.spaces[0].pinned);
+        assert!(after.iter().all(|(depth, id)| *depth == 0 && id != "d"));
+        assert_eq!(after.len(), before.len() - 1);
+        assert_eq!(after[0].1, before[1].1);
+        // A tab is no folder: nothing goes.
+        let tab = after[0].1.clone();
+        apply(&mut s, &Change::RemoveFolder { item: tab });
+        assert_eq!(outline(&s.spaces[0].pinned), after);
     }
 
     fn moved(item: &str, folder: Option<&str>, before: Option<&str>) -> Change {
