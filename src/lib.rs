@@ -247,6 +247,59 @@ pub fn remove_space(dir: String, space: String) -> Result<Option<Sidebar>, SyncE
     change(&dir, edits::Change::RemoveSpace { item: space })
 }
 
+/// Put favorite `item` before favorite `before`, among the favorites of all
+/// profiles; last without one. The profile it runs in stays.
+#[uniffi::export]
+pub fn move_favorite(
+    dir: String,
+    item: String,
+    before: Option<String>,
+) -> Result<Option<Sidebar>, SyncError> {
+    change(&dir, edits::Change::MoveFavorite { item, before })
+}
+
+/// A new folder named `title`, last in the pinned tree of `space`, or last
+/// in its folder `parent`.
+#[uniffi::export]
+pub fn new_folder(
+    dir: String,
+    space: String,
+    title: String,
+    parent: Option<String>,
+) -> Result<Option<Sidebar>, SyncError> {
+    let id = edits::new_id();
+    change(
+        &dir,
+        edits::Change::NewFolder {
+            space,
+            item: id,
+            title: title.trim().to_string(),
+            parent,
+        },
+    )
+}
+
+/// Put pinned tab or folder `item` into folder `folder` of its space (none:
+/// the top of the pinned tree), before `before` there; last without one.
+/// Nothing goes into a smart folder or out of one, and a folder not into
+/// itself: then nothing changes.
+#[uniffi::export]
+pub fn move_pinned(
+    dir: String,
+    item: String,
+    folder: Option<String>,
+    before: Option<String>,
+) -> Result<Option<Sidebar>, SyncError> {
+    change(
+        &dir,
+        edits::Change::MovePinned {
+            item,
+            folder,
+            before,
+        },
+    )
+}
+
 /// Unpin pinned tab `item`, or remove favorite `item`. It goes to the
 /// archive.
 #[uniffi::export]
