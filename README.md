@@ -32,7 +32,9 @@ another device can take over: a desktop then makes the changes it knows, as
 before phones wrote the sidebar. The format, the handover and the changes
 are described in `src/devices.rs` and `src/edits.rs`.
 
-- `src/lib.rs`: the functions the apps call.
+- `src/lib.rs`: the functions the apps call. Among them `clean_link` and
+  `clean_opened_link`, which take the tracking parameters out of an address
+  as the desktop does (`magnetite_core::links`).
 - `src/chain.rs`: the requests, and writing this phone's changes. They
   repeat part of the desktop's sync client (`crates/app/src/sync.rs` in
   magnetite); the two should become one crate.
