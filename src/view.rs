@@ -11,6 +11,20 @@ use magnetite_core::{SidebarNode, SidebarSnapshot, TabItem};
 pub struct Sidebar {
     pub version: u64,
     pub spaces: Vec<Space>,
+    /// The favorites of all profiles in the one order they have, each with
+    /// its profile: to sort and to manage them. A space shows those of its
+    /// own profile (`Space::favorites`).
+    pub favorites: Vec<ListedFavorite>,
+}
+
+/// A favorite among those of all profiles.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct ListedFavorite {
+    pub page: Page,
+    /// The name of the profile it runs in.
+    pub profile: String,
+    /// That profile's colour, if it has one.
+    pub accent: Option<Accent>,
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
@@ -111,6 +125,15 @@ pub fn archive(
         .collect()
 }
 
+fn accent(color: magnetite_core::Color) -> Accent {
+    let c = color.sanitised();
+    Accent {
+        red: c.red,
+        green: c.green,
+        blue: c.blue,
+    }
+}
+
 /// A page a phone can open: web addresses only. `home` picks where pinned
 /// tabs and favorites open: at their home address, not where the desktop
 /// last left them.
@@ -176,14 +199,7 @@ pub fn sidebar(snapshot: &SidebarSnapshot, version: u64, waiting: &HashSet<Strin
                 id: space.id.clone(),
                 title: space.title.clone(),
                 icon: space.icon.clone(),
-                accent: space.accent.map(|c| {
-                    let c = c.sanitised();
-                    Accent {
-                        red: c.red,
-                        green: c.green,
-                        blue: c.blue,
-                    }
-                }),
+                accent: space.accent.map(accent),
                 profile_id: space.profile_id.clone(),
                 ephemeral: snapshot
                     .profiles
@@ -201,7 +217,21 @@ pub fn sidebar(snapshot: &SidebarSnapshot, version: u64, waiting: &HashSet<Strin
             }
         })
         .collect();
-    Sidebar { version, spaces }
+    let favorites = (snapshot.favorites_in_order().into_iter())
+        .filter_map(|(profile, tab)| {
+            let profile = snapshot.profiles.iter().find(|p| p.id == *profile);
+            Some(ListedFavorite {
+                page: page(tab, true, waiting)?,
+                profile: profile.map(|p| p.name.clone()).unwrap_or_default(),
+                accent: profile.and_then(|p| p.color).map(accent),
+            })
+        })
+        .collect();
+    Sidebar {
+        version,
+        spaces,
+        favorites,
+    }
 }
 
 #[cfg(test)]
@@ -319,6 +349,11 @@ mod tests {
                 .collect()
         };
         assert_eq!(ids(0), ["f3", "f1", "f2"], "the one list's order");
+        // All of them with their profile, whatever the space.
+        let all: Vec<(&str, &str)> = (shown.favorites.iter())
+            .map(|f| (f.page.id.as_str(), f.profile.as_str()))
+            .collect();
+        assert_eq!(all, [("f3", "Me"), ("f1", "Me"), ("f2", "Me")]);
         assert_eq!(ids(1), ["f1", "f2"], "not the one for the other space");
     }
 
