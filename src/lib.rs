@@ -35,7 +35,7 @@ use std::path::Path;
 pub use blocking::{FilterList, ListsUpdate};
 pub use devices::{Device, DeviceTab};
 pub use history::{History, Visit};
-pub use view::{Accent, Archived, Page, Row, RowItem, Sidebar, Space};
+pub use view::{Accent, Archived, ListedFavorite, Page, Row, RowItem, Sidebar, Space};
 
 uniffi::setup_scaffolding!();
 
