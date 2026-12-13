@@ -206,7 +206,8 @@ impl Change {
         let named = match self {
             Change::Pin { space, item, .. }
             | Change::Favorite { space, item, .. }
-            | Change::Close { space, item, .. } => vec![Some(item), Some(space)],
+            | Change::Close { space, item, .. }
+            | Change::Bookmark { space, item, .. } => vec![Some(item), Some(space)],
             Change::MoveSpace { item, before } | Change::MoveFavorite { item, before } => {
                 vec![Some(item), before.as_ref()]
             }
@@ -228,7 +229,8 @@ impl Change {
             | Change::Forget { item }
             | Change::SpaceIcon { item, .. }
             | Change::SpaceColor { item, .. }
-            | Change::RemoveSpace { item } => vec![Some(item)],
+            | Change::RemoveSpace { item }
+            | Change::RemoveBookmark { item } => vec![Some(item)],
         };
         named.into_iter().flatten().map(String::as_str).collect()
     }
@@ -240,7 +242,8 @@ impl Change {
             | Change::Favorite { item, .. }
             | Change::NewSpace { item, .. }
             | Change::Restore { item }
-            | Change::NewFolder { item, .. } => Some(item),
+            | Change::NewFolder { item, .. }
+            | Change::Bookmark { item, .. } => Some(item),
             Change::Rename { .. }
             | Change::Remove { .. }
             | Change::Forget { .. }
@@ -250,7 +253,8 @@ impl Change {
             | Change::MoveSpace { .. }
             | Change::RemoveSpace { .. }
             | Change::MoveFavorite { .. }
-            | Change::MovePinned { .. } => None,
+            | Change::MovePinned { .. }
+            | Change::RemoveBookmark { .. } => None,
         }
     }
 }
@@ -757,11 +761,15 @@ pub fn apply_both(
             url,
             title,
         } => {
+            // Made already, in whichever space it is now.
+            if snapshot.all_bookmarks().any(|b| &b.id == item) {
+                return None;
+            }
             let space = snapshot.spaces.iter_mut().find(|s| &s.id == space)?;
-            // Made already, or an address the space has saved.
+            // An address the space has saved.
             let saved = (space.bookmarks.iter())
                 .flat_map(SidebarNode::tabs)
-                .any(|b| &b.id == item || &b.url == url);
+                .any(|b| &b.url == url);
             if saved {
                 return None;
             }
@@ -1611,6 +1619,13 @@ mod tests {
         assert!(apply(&mut s, &save("b2", "https://two.example/")).is_none());
         assert!(apply(&mut s, &save("b3", "https://one.example/")).is_none());
         assert!(apply(&mut s, &save("b4", "https://x.example/")).is_some());
+        // Made again after a desktop moved it to another space: still once.
+        let mut moved = two_spaces();
+        apply(&mut moved, &save("b6", "https://z.example/"));
+        let b6 = moved.spaces[0].bookmarks.remove(0);
+        moved.spaces[1].bookmarks.push(b6);
+        assert!(apply(&mut moved, &save("b6", "https://z.example/")).is_none());
+        assert_eq!(moved.all_bookmarks().filter(|b| b.id == "b6").count(), 1);
         let none = Change::Bookmark {
             space: "gone".into(),
             item: "b5".into(),

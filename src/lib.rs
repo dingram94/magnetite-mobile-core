@@ -301,7 +301,8 @@ pub fn move_pinned(
 }
 
 /// Save `url` as a bookmark of `space`, first of its bookmarks. An address
-/// the space has a bookmark of already is not saved twice.
+/// the space has a bookmark of already is not saved twice. Nothing is kept
+/// for a space the chain does not have, such as the phone's private one.
 #[uniffi::export]
 pub fn add_bookmark(
     dir: String,
@@ -310,6 +311,9 @@ pub fn add_bookmark(
     title: String,
 ) -> Result<Option<Sidebar>, SyncError> {
     let url = web_address(&url)?;
+    if !chain::has_space(Path::new(&dir), &space) {
+        return Ok(chain::cached(Path::new(&dir)));
+    }
     let id = edits::new_id();
     change(
         &dir,
