@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use magnetite_core::archive::ArchivedTab;
-use magnetite_core::{Favorite, Other, SidebarNode, SidebarSnapshot, Space, TabItem};
+use magnetite_core::{Color, Favorite, Other, SidebarNode, SidebarSnapshot, Space, TabItem};
 use serde::{Deserialize, Serialize};
 
 use crate::SyncError;
@@ -77,18 +77,44 @@ pub enum Change {
     /// A pinned tab or a favorite goes, into the archive.
     Remove { item: String },
     /// An archived tab comes back as a Today tab of its space. Desktops do
-    /// not make this one for a phone: it waits until the phone can write.
+    /// not make this one for a phone, so it is not listed for one: it waits
+    /// until the phone can write.
     Restore { item: String },
     /// An archived tab is removed from the archive for good. As `Restore`.
     Forget { item: String },
     /// A tab `item` closed on this phone, which was open in `space`, goes
-    /// to the archive. As `Restore`, and never listed for a desktop.
+    /// to the archive. As `Restore`.
     Close {
         space: String,
         item: String,
         url: String,
         title: String,
     },
+    /// The icon of space `item`: an emoji, or the name of one of the
+    /// desktop's icons; none: no icon of its own. As `Restore`.
+    SpaceIcon {
+        item: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<String>,
+    },
+    /// The colour of space `item`; none: no colour of its own. As
+    /// `Restore`.
+    SpaceColor {
+        item: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accent: Option<Color>,
+    },
+    /// Space `item` goes before space `before`; last without one, or with
+    /// one that is gone. As `Restore`.
+    MoveSpace {
+        item: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
+    },
+    /// Space `item` goes, as a desktop deletes one: its pinned and Today
+    /// tabs go to the archive like closed ones, its bookmarks go with it.
+    /// Never the last space. As `Restore`.
+    RemoveSpace { item: String },
 }
 
 impl Change {
@@ -102,9 +128,84 @@ impl Change {
             | Change::Remove { item }
             | Change::Restore { item }
             | Change::Forget { item }
-            | Change::Close { item, .. } => item,
+            | Change::Close { item, .. }
+            | Change::SpaceIcon { item, .. }
+            | Change::SpaceColor { item, .. }
+            | Change::MoveSpace { item, .. }
+            | Change::RemoveSpace { item } => item,
         }
     }
+
+    /// Whether a desktop makes this change for a phone (`Change` in
+    /// magnetite's `crates/app/src/devices.rs`). It notes each change of
+    /// these kinds as applied, made or not, and leaves the others alone.
+    pub fn desktop_makes(&self) -> bool {
+        matches!(
+            self,
+            Change::Pin { .. }
+                | Change::Favorite { .. }
+                | Change::NewSpace { .. }
+                | Change::Rename { .. }
+                | Change::Remove { .. }
+        )
+    }
+
+    /// The items and spaces the change names: its item, the space it is
+    /// made in, the one it goes before.
+    fn names(&self) -> Vec<&str> {
+        let named = match self {
+            Change::Pin { space, item, .. }
+            | Change::Favorite { space, item, .. }
+            | Change::Close { space, item, .. } => vec![Some(item), Some(space)],
+            Change::MoveSpace { item, before } => vec![Some(item), before.as_ref()],
+            Change::NewSpace { item, .. }
+            | Change::Rename { item, .. }
+            | Change::Remove { item }
+            | Change::Restore { item }
+            | Change::Forget { item }
+            | Change::SpaceIcon { item, .. }
+            | Change::SpaceColor { item, .. }
+            | Change::RemoveSpace { item } => vec![Some(item)],
+        };
+        named.into_iter().flatten().map(String::as_str).collect()
+    }
+
+    /// The item the change puts in the sidebar, if it puts one there.
+    fn creates(&self) -> Option<&str> {
+        match self {
+            Change::Pin { item, .. }
+            | Change::Favorite { item, .. }
+            | Change::NewSpace { item, .. }
+            | Change::Restore { item } => Some(item),
+            Change::Rename { .. }
+            | Change::Remove { .. }
+            | Change::Forget { .. }
+            | Change::Close { .. }
+            | Change::SpaceIcon { .. }
+            | Change::SpaceColor { .. }
+            | Change::MoveSpace { .. }
+            | Change::RemoveSpace { .. } => None,
+        }
+    }
+}
+
+/// Of `pending`, the edits to list for a desktop to make. A desktop notes
+/// what it reads as applied, made or not, so: only the kinds it makes; none
+/// about an item only this phone makes (a rename of an archived tab this
+/// phone brings back: the desktop would not find the tab); and none that
+/// makes an item an edit only this phone makes is about (a new space this
+/// phone gives an icon: written before the desktop's space reaches the
+/// chain, the icon would find no space). Those wait for this phone to write
+/// them, in order.
+pub fn for_desktop(pending: &[Edit]) -> Vec<&Edit> {
+    let phone_only = || pending.iter().filter(|e| !e.change.desktop_makes());
+    let made_here: HashSet<&str> = phone_only().filter_map(|e| e.change.creates()).collect();
+    let named_here: HashSet<&str> = phone_only().flat_map(|e| e.change.names()).collect();
+    (pending.iter())
+        .filter(|e| e.change.desktop_makes())
+        .filter(|e| !e.change.names().iter().any(|n| made_here.contains(n)))
+        .filter(|e| e.change.creates().is_none_or(|i| !named_here.contains(i)))
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -120,7 +221,8 @@ pub struct Edit {
 /// This phone's edits, as kept in `edits.json`.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Kept {
-    /// Not applied by a desktop yet: listed in the `devices` entry.
+    /// Not made in the chain yet; those a desktop makes are listed in the
+    /// `devices` entry (`for_desktop`).
     #[serde(default)]
     pending: Vec<Edit>,
     /// Applied by a desktop, shown until the sidebar shows them: the desktop
@@ -434,6 +536,79 @@ pub fn apply_both(
             }
             None
         }
+        Change::SpaceIcon { item, icon } => {
+            let space = snapshot.spaces.iter_mut().find(|s| &s.id == item)?;
+            // The phone does not show an icon of its own image: the glyph
+            // under it is chosen again to replace it.
+            if space.icon == *icon && space.icon_image.is_none() {
+                return None;
+            }
+            space.icon.clone_from(icon);
+            // An icon of its own image gives way to the one chosen.
+            space.icon_image = None;
+            Some(item.clone())
+        }
+        Change::SpaceColor { item, accent } => {
+            let space = snapshot.spaces.iter_mut().find(|s| &s.id == item)?;
+            if space.accent == *accent {
+                return None;
+            }
+            space.accent = *accent;
+            Some(item.clone())
+        }
+        Change::MoveSpace { item, before } => {
+            // Dropped where it stands.
+            if before.as_ref() == Some(item) {
+                return None;
+            }
+            let spaces = &mut snapshot.spaces;
+            let from = spaces.iter().position(|s| &s.id == item)?;
+            let ids =
+                |spaces: &[Space]| -> Vec<String> { spaces.iter().map(|s| s.id.clone()).collect() };
+            let was = ids(spaces);
+            let space = spaces.remove(from);
+            let to = (before.as_ref())
+                .and_then(|b| spaces.iter().position(|s| &s.id == b))
+                .unwrap_or(spaces.len());
+            spaces.insert(to, space);
+            (ids(spaces) != was).then(|| item.clone())
+        }
+        Change::RemoveSpace { item } => {
+            if snapshot.spaces.len() < 2 {
+                return None;
+            }
+            let found = snapshot.spaces.iter().position(|s| &s.id == item)?;
+            // As closed tabs (`is_private_tab` in magnetite): none of a
+            // profile that keeps nothing, the tab's own or else the space's,
+            // none of a profile of its own that is gone, and none of
+            // Magnetite's own pages.
+            let space = &snapshot.spaces[found];
+            let profile = |id: &str| snapshot.profiles.iter().find(|p| p.id == id);
+            let recorded = |t: &&TabItem| match &t.profile_id {
+                Some(own) => profile(own).is_some_and(|p| !p.ephemeral),
+                None => profile(&space.profile_id).is_none_or(|p| !p.ephemeral),
+            };
+            let tabs = (space.pinned.iter().flat_map(SidebarNode::tabs)).chain(&space.today);
+            let gone: Vec<TabItem> = tabs
+                .filter(recorded)
+                .filter(|t| !t.url.starts_with("magnetite://"))
+                .cloned()
+                .collect();
+            for mut tab in gone {
+                // It comes back as a Today tab, where it was left.
+                tab.home_url = None;
+                tab.keep_active = false;
+                tab.end_panel();
+                archive.push(ArchivedTab {
+                    tab,
+                    space_id: item.clone(),
+                    archived_at: at,
+                    other: Other::new(),
+                });
+            }
+            snapshot.spaces.remove(found);
+            None
+        }
     }
 }
 
@@ -458,7 +633,13 @@ fn shows(snapshot: &SidebarSnapshot, change: &Change) -> bool {
         Change::Rename { item, title } => title_of(snapshot, item) == Some(title.as_str()),
         Change::Remove { item } => !find_tab(snapshot, item),
         // No desktop makes these; nothing of them is ever left to show.
-        Change::Restore { .. } | Change::Forget { .. } | Change::Close { .. } => true,
+        Change::Restore { .. }
+        | Change::Forget { .. }
+        | Change::Close { .. }
+        | Change::SpaceIcon { .. }
+        | Change::SpaceColor { .. }
+        | Change::MoveSpace { .. }
+        | Change::RemoveSpace { .. } => true,
     }
 }
 
@@ -732,5 +913,242 @@ mod tests {
         assert!(propose(&dir, pin("n")).is_err());
         assert!(pending(&dir).is_err());
         assert_eq!(std::fs::read_to_string(path(&dir)).unwrap(), "{ not json");
+    }
+
+    /// `snapshot` with a second space `t` behind `s`: a pinned tab away from
+    /// its page, a Today tab, one of Magnetite's own pages and a bookmark.
+    fn two_spaces() -> SidebarSnapshot {
+        let mut s = snapshot();
+        s.spaces.push(Space {
+            id: "t".into(),
+            title: "Play".into(),
+            profile_id: "p".into(),
+            pinned: vec![SidebarNode::Tab(TabItem {
+                home_url: Some("https://pin.example/".into()),
+                ..TabItem::new("p1", "https://pin.example/deep", "Pin")
+            })],
+            today: vec![
+                TabItem::new("n1", "https://now.example/", "Now"),
+                TabItem::new("own", "magnetite://ui/settings", "Settings"),
+            ],
+            bookmarks: vec![SidebarNode::Tab(TabItem::new(
+                "b1",
+                "https://b.example/",
+                "B",
+            ))],
+            ..Space::default()
+        });
+        s
+    }
+
+    #[test]
+    fn a_space_gets_an_icon_and_a_colour_once() {
+        let mut s = snapshot();
+        let icon = Change::SpaceIcon {
+            item: "s".into(),
+            icon: Some("rocket".into()),
+        };
+        let red = Color {
+            red: 1.0,
+            green: 0.0,
+            blue: 0.0,
+        };
+        let colour = Change::SpaceColor {
+            item: "s".into(),
+            accent: Some(red),
+        };
+        assert_eq!(apply(&mut s, &icon).as_deref(), Some("s"));
+        assert_eq!(apply(&mut s, &colour).as_deref(), Some("s"));
+        assert_eq!(
+            (s.spaces[0].icon.as_deref(), s.spaces[0].accent),
+            (Some("rocket"), Some(red))
+        );
+        // Made already: nothing waits to be shown.
+        assert!(apply(&mut s, &icon).is_none() && apply(&mut s, &colour).is_none());
+        // A picture of its own, which the phone does not show, gives way to
+        // the glyph under it chosen again.
+        s.spaces[0].icon_image = Some("data:image/png;base64,AA==".into());
+        assert!(apply(&mut s, &icon).is_some() && s.spaces[0].icon_image.is_none());
+        // None of its own again, and nothing for a space that is not there.
+        let none = Change::SpaceColor {
+            item: "s".into(),
+            accent: None,
+        };
+        assert!(apply(&mut s, &none).is_some() && s.spaces[0].accent.is_none());
+        let gone = Change::SpaceIcon {
+            item: "gone".into(),
+            icon: None,
+        };
+        assert!(apply(&mut s, &gone).is_none());
+        // As it is kept on the phone.
+        let kept = serde_json::to_value(&none).unwrap();
+        assert_eq!(kept, serde_json::json!({"op": "space_color", "item": "s"}));
+    }
+
+    #[test]
+    fn a_space_moves_before_another_or_to_the_end() {
+        let mut s = two_spaces();
+        let ids = |s: &SidebarSnapshot| -> Vec<String> {
+            s.spaces.iter().map(|x| x.id.clone()).collect()
+        };
+        let to = |item: &str, before: Option<&str>| Change::MoveSpace {
+            item: item.into(),
+            before: before.map(Into::into),
+        };
+        assert_eq!(apply(&mut s, &to("t", Some("s"))).as_deref(), Some("t"));
+        assert_eq!(ids(&s), ["t", "s"]);
+        assert!(
+            apply(&mut s, &to("t", Some("s"))).is_none(),
+            "it stands there"
+        );
+        // Last without a space to stand before, or with one that is gone.
+        assert!(apply(&mut s, &to("t", None)).is_some());
+        assert_eq!(ids(&s), ["s", "t"]);
+        assert!(apply(&mut s, &to("s", Some("gone"))).is_some());
+        assert_eq!(ids(&s), ["t", "s"]);
+        // Dropped where it stands.
+        assert!(apply(&mut s, &to("t", Some("t"))).is_none());
+        assert_eq!(ids(&s), ["t", "s"]);
+    }
+
+    #[test]
+    fn a_removed_space_leaves_its_tabs_in_the_archive_and_the_last_one_stays() {
+        let mut s = two_spaces();
+        let mut archive = Vec::new();
+        let remove = |item: &str| Change::RemoveSpace { item: item.into() };
+        assert!(apply_both(&mut s, &mut archive, &remove("t"), 7).is_none());
+        assert_eq!(s.spaces.len(), 1);
+        // The pinned tab where it was left, the Today tab; not Magnetite's own
+        // page, and no bookmark.
+        let left: Vec<(&str, &str, Option<&str>)> = (archive.iter())
+            .map(|a| {
+                (
+                    a.tab.id.as_str(),
+                    a.tab.url.as_str(),
+                    a.tab.home_url.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            left,
+            [
+                ("p1", "https://pin.example/deep", None),
+                ("n1", "https://now.example/", None)
+            ]
+        );
+        assert!(
+            archive
+                .iter()
+                .all(|a| a.space_id == "t" && a.archived_at == 7)
+        );
+        // Made twice without harm, and never the last space.
+        assert!(apply_both(&mut s, &mut archive, &remove("t"), 8).is_none());
+        assert!(apply_both(&mut s, &mut archive, &remove("s"), 8).is_none());
+        assert_eq!((s.spaces.len(), archive.len()), (1, 2));
+    }
+
+    #[test]
+    fn a_space_whose_profile_keeps_nothing_leaves_no_record() {
+        let mut s = two_spaces();
+        s.profiles.push(magnetite_core::Profile {
+            id: "q".into(),
+            name: "Gone".into(),
+            is_default: false,
+            ephemeral: true,
+            isolated: false,
+            color: None,
+            other: Other::new(),
+        });
+        s.spaces[1].profile_id = "q".into();
+        let mut archive = Vec::new();
+        apply_both(
+            &mut s,
+            &mut archive,
+            &Change::RemoveSpace { item: "t".into() },
+            7,
+        );
+        assert_eq!((s.spaces.len(), archive.len()), (1, 0));
+    }
+
+    #[test]
+    fn a_tab_of_a_profile_of_its_own_is_recorded_as_that_profile_keeps() {
+        let mut s = two_spaces();
+        s.profiles.push(magnetite_core::Profile {
+            id: "q".into(),
+            name: "Gone".into(),
+            is_default: false,
+            ephemeral: true,
+            isolated: false,
+            color: None,
+            other: Other::new(),
+        });
+        // A space of the profile that keeps nothing: its Today tab of a
+        // lasting profile is recorded; its pinned tab of a profile that is
+        // gone is not, as the desktop takes that one for private.
+        s.spaces[1].profile_id = "q".into();
+        s.spaces[1].today[0].profile_id = Some("p".into());
+        if let SidebarNode::Tab(t) = &mut s.spaces[1].pinned[0] {
+            t.profile_id = Some("gone".into());
+        }
+        let mut archive = Vec::new();
+        let remove = Change::RemoveSpace { item: "t".into() };
+        apply_both(&mut s, &mut archive, &remove, 7);
+        let recorded: Vec<&str> = archive.iter().map(|a| a.tab.id.as_str()).collect();
+        assert_eq!(recorded, ["n1"]);
+    }
+
+    fn edit(id: &str, change: Change) -> Edit {
+        Edit {
+            id: id.into(),
+            made_at: 1,
+            change,
+        }
+    }
+
+    #[test]
+    fn a_desktop_is_asked_only_for_what_it_makes_and_can_find() {
+        let pending = [
+            edit("pin", pin("p")),
+            edit(
+                "close",
+                Change::Close {
+                    space: "s".into(),
+                    item: "c".into(),
+                    url: "https://c.example/".into(),
+                    title: "C".into(),
+                },
+            ),
+            edit(
+                "space",
+                Change::NewSpace {
+                    item: "s9".into(),
+                    title: "Trip".into(),
+                    icon: None,
+                },
+            ),
+            edit(
+                "icon",
+                Change::SpaceIcon {
+                    item: "s9".into(),
+                    icon: Some("plane".into()),
+                },
+            ),
+            edit("back", Change::Restore { item: "old".into() }),
+            edit(
+                "rename",
+                Change::Rename {
+                    item: "old".into(),
+                    title: "Old".into(),
+                },
+            ),
+            edit("remove", Change::Remove { item: "f1".into() }),
+        ];
+        let listed: Vec<&str> = (for_desktop(&pending).iter())
+            .map(|e| e.id.as_str())
+            .collect();
+        // Not what no desktop makes; not the space the phone gives an icon,
+        // nor the rename of the tab the phone brings back. A pin into the
+        // space a tab was closed in is listed.
+        assert_eq!(listed, ["pin", "remove"]);
     }
 }

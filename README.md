@@ -8,7 +8,8 @@ the archive it holds, and changing them. The apps call it through
 [UniFFI](https://mozilla.github.io/uniffi-rs/).
 
 A phone's changes to the sidebar (pin a page, add a favorite, a new space,
-rename, remove) and to the archive (bring a closed tab back, remove one for
+rename, remove; a space's icon, colour and place, and deleting one) and to
+the archive (bring a closed tab back, remove one for
 good) are shown at once, marked as waiting, and written into the chain by
 the phone itself: it reads the newest sidebar and archive, makes its changes
 in them and writes them as the next versions. A removed pinned tab or
@@ -25,10 +26,10 @@ keeps the fields this version does not know
 so the phone writes back what a newer desktop put there, and it does not
 write over a sidebar or archive in a newer format.
 
-While a write does not go through, the changes stay listed in the phone's
-entry of a third collection, `devices`, next to the tabs open on it, which
-another device can take over: a desktop then makes the changes it knows, as
-before phones wrote the sidebar. The format, the handover and the changes
+While a write does not go through, the changes a desktop knows stay listed
+in the phone's entry of a third collection, `devices`, next to the tabs open
+on it, which another device can take over: a desktop then makes them, as
+before phones wrote the sidebar. The others wait for the phone. The format, the handover and the changes
 are described in `src/devices.rs` and `src/edits.rs`.
 
 - `src/lib.rs`: the functions the apps call.
