@@ -184,7 +184,8 @@ impl Demo {
     }
 
     /// Play a desktop that makes the changes to the sidebar the other
-    /// devices asked for, writes the sidebar and says which it made
+    /// devices asked for, of the kinds a desktop makes, writes the sidebar
+    /// and notes each as applied, made or not, as a desktop does
     /// (`POST /demo/apply`). Returns how many.
     pub fn apply_all(&self) -> usize {
         use magnetite_mobile_core::edits::{Edit, apply};
@@ -199,6 +200,7 @@ impl Demo {
             .iter()
             .flat_map(|d| d["edits"].as_array().cloned().unwrap_or_default())
             .filter_map(|e| serde_json::from_value(e).ok())
+            .filter(|e: &Edit| e.change.desktop_makes())
             .filter(|e: &Edit| !before.contains(&serde_json::Value::from(e.id.clone())))
             .collect();
         if edits.is_empty() {
