@@ -107,6 +107,15 @@ pub fn archives(dir: &Path, space: &str) -> bool {
     })
 }
 
+/// Whether the sidebar last read, with this phone's edits on top, has space
+/// `space`. The phone's private space is not one of the chain's.
+pub fn has_space(dir: &Path, space: &str) -> bool {
+    kept(dir).is_some_and(|mut kept| {
+        edits::overlay(dir, &mut kept.snapshot);
+        kept.snapshot.spaces.iter().any(|s| s.id == space)
+    })
+}
+
 /// The archive last read with this phone's edits on top, newest first.
 pub fn cached_archive(dir: &Path) -> Vec<Archived> {
     let Some(mut kept) = kept(dir) else {

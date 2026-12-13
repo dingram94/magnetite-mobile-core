@@ -8,8 +8,8 @@
 //! what arrives with their own changes (magnetite, `docs/spec/sync.md`), and
 //! the model keeps the fields this version does not know, so the phone
 //! writes back what a newer desktop put there. While a write does not go
-//! through, a desktop is asked to make the changes, as before phones wrote:
-//! they are listed in this phone's entry of the `devices` collection
+//! through, a desktop is asked to make those it knows, as before phones
+//! wrote: they are listed in this phone's entry of the `devices` collection
 //! (`devices` module), with the tabs open on it, which another device can
 //! take over. The phone's history (`History`) stays on the phone, and so do
 //! its filter lists for content blocking (`blocking` module).
@@ -104,7 +104,7 @@ pub fn forget(dir: String) {
 
 /// Write the changes kept in `dir` into the chain's sidebar and archive, and
 /// tell the chain which `tabs` are open on this `device` (and the changes
-/// that could not be written, for a desktop to make); learn which tabs
+/// not written that a desktop makes, for it to make); learn which tabs
 /// another device took over since: their ids are returned, and the app
 /// closes those tabs. Writes only what changed.
 #[uniffi::export]
@@ -258,8 +258,8 @@ pub fn move_favorite(
     change(&dir, edits::Change::MoveFavorite { item, before })
 }
 
-/// A new folder named `title`, last in the pinned tree of `space`, or last
-/// in its folder `parent`.
+/// A new folder named `title` ("Untitled" without one, as on a desktop),
+/// last in the pinned tree of `space`, or last in its folder `parent`.
 #[uniffi::export]
 pub fn new_folder(
     dir: String,
@@ -301,7 +301,8 @@ pub fn move_pinned(
 }
 
 /// Save `url` as a bookmark of `space`, first of its bookmarks. An address
-/// the space has a bookmark of already is not saved twice.
+/// the space has a bookmark of already is not saved twice. Nothing is kept
+/// for a space the chain does not have, such as the phone's private one.
 #[uniffi::export]
 pub fn add_bookmark(
     dir: String,
@@ -310,6 +311,9 @@ pub fn add_bookmark(
     title: String,
 ) -> Result<Option<Sidebar>, SyncError> {
     let url = web_address(&url)?;
+    if !chain::has_space(Path::new(&dir), &space) {
+        return Ok(chain::cached(Path::new(&dir)));
+    }
     let id = edits::new_id();
     change(
         &dir,

@@ -80,12 +80,13 @@ pub enum Change {
     /// A pinned tab or a favorite goes, into the archive.
     Remove { item: String },
     /// An archived tab comes back as a Today tab of its space. Desktops do
-    /// not make this one for a phone: it waits until the phone can write.
+    /// not make this one for a phone, so it is not listed for one: it waits
+    /// until the phone can write.
     Restore { item: String },
     /// An archived tab is removed from the archive for good. As `Restore`.
     Forget { item: String },
     /// A tab `item` closed on this phone, which was open in `space`, goes
-    /// to the archive. As `Restore`, and never listed for a desktop.
+    /// to the archive. As `Restore`.
     Close {
         space: String,
         item: String,
@@ -190,6 +191,97 @@ impl Change {
             | Change::RemoveFolder { item } => item,
         }
     }
+
+    /// Whether a desktop makes this change for a phone (`Change` in
+    /// magnetite's `crates/app/src/devices.rs`). It notes each change of
+    /// these kinds as applied, made or not, and leaves the others alone.
+    pub fn desktop_makes(&self) -> bool {
+        matches!(
+            self,
+            Change::Pin { .. }
+                | Change::Favorite { .. }
+                | Change::NewSpace { .. }
+                | Change::Rename { .. }
+                | Change::Remove { .. }
+        )
+    }
+
+    /// The items and spaces the change names: its item, the space it is
+    /// made in, the folder it goes into, the one it goes before.
+    fn names(&self) -> Vec<&str> {
+        let named = match self {
+            Change::Pin { space, item, .. }
+            | Change::Favorite { space, item, .. }
+            | Change::Close { space, item, .. }
+            | Change::Bookmark { space, item, .. } => vec![Some(item), Some(space)],
+            Change::MoveSpace { item, before } | Change::MoveFavorite { item, before } => {
+                vec![Some(item), before.as_ref()]
+            }
+            Change::NewFolder {
+                space,
+                item,
+                parent,
+                ..
+            } => vec![Some(item), Some(space), parent.as_ref()],
+            Change::MovePinned {
+                item,
+                folder,
+                before,
+            } => vec![Some(item), folder.as_ref(), before.as_ref()],
+            Change::NewSpace { item, .. }
+            | Change::Rename { item, .. }
+            | Change::Remove { item }
+            | Change::Restore { item }
+            | Change::Forget { item }
+            | Change::SpaceIcon { item, .. }
+            | Change::SpaceColor { item, .. }
+            | Change::RemoveSpace { item }
+            | Change::RemoveBookmark { item } => vec![Some(item)],
+        };
+        named.into_iter().flatten().map(String::as_str).collect()
+    }
+
+    /// The item the change puts in the sidebar, if it puts one there.
+    fn creates(&self) -> Option<&str> {
+        match self {
+            Change::Pin { item, .. }
+            | Change::Favorite { item, .. }
+            | Change::NewSpace { item, .. }
+            | Change::Restore { item }
+            | Change::NewFolder { item, .. }
+            | Change::Bookmark { item, .. } => Some(item),
+            Change::Rename { .. }
+            | Change::Remove { .. }
+            | Change::Forget { .. }
+            | Change::Close { .. }
+            | Change::SpaceIcon { .. }
+            | Change::SpaceColor { .. }
+            | Change::MoveSpace { .. }
+            | Change::RemoveSpace { .. }
+            | Change::MoveFavorite { .. }
+            | Change::MovePinned { .. }
+            | Change::RemoveBookmark { .. } => None,
+        }
+    }
+}
+
+/// Of `pending`, the edits to list for a desktop to make. A desktop notes
+/// what it reads as applied, made or not, so: only the kinds it makes; none
+/// about an item only this phone makes (a rename of an archived tab this
+/// phone brings back: the desktop would not find the tab); and none that
+/// makes an item an edit only this phone makes is about (a new space this
+/// phone gives an icon: written before the desktop's space reaches the
+/// chain, the icon would find no space). Those wait for this phone to write
+/// them, in order.
+pub fn for_desktop(pending: &[Edit]) -> Vec<&Edit> {
+    let phone_only = || pending.iter().filter(|e| !e.change.desktop_makes());
+    let made_here: HashSet<&str> = phone_only().filter_map(|e| e.change.creates()).collect();
+    let named_here: HashSet<&str> = phone_only().flat_map(|e| e.change.names()).collect();
+    (pending.iter())
+        .filter(|e| e.change.desktop_makes())
+        .filter(|e| !e.change.names().iter().any(|n| made_here.contains(n)))
+        .filter(|e| e.change.creates().is_none_or(|i| !named_here.contains(i)))
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -205,7 +297,8 @@ pub struct Edit {
 /// This phone's edits, as kept in `edits.json`.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Kept {
-    /// Not applied by a desktop yet: listed in the `devices` entry.
+    /// Not made in the chain yet; those a desktop makes are listed in the
+    /// `devices` entry (`for_desktop`).
     #[serde(default)]
     pending: Vec<Edit>,
     /// Applied by a desktop, shown until the sidebar shows them: the desktop
@@ -521,7 +614,9 @@ pub fn apply_both(
         }
         Change::SpaceIcon { item, icon } => {
             let space = snapshot.spaces.iter_mut().find(|s| &s.id == item)?;
-            if space.icon == *icon {
+            // The phone does not show an icon of its own image: the glyph
+            // under it is chosen again to replace it.
+            if space.icon == *icon && space.icon_image.is_none() {
                 return None;
             }
             space.icon.clone_from(icon);
@@ -538,6 +633,10 @@ pub fn apply_both(
             Some(item.clone())
         }
         Change::MoveSpace { item, before } => {
+            // Dropped where it stands.
+            if before.as_ref() == Some(item) {
+                return None;
+            }
             let spaces = &mut snapshot.spaces;
             let from = spaces.iter().position(|s| &s.id == item)?;
             let ids =
@@ -555,15 +654,19 @@ pub fn apply_both(
                 return None;
             }
             let found = snapshot.spaces.iter().position(|s| &s.id == item)?;
-            // As closed tabs: none of a profile that keeps nothing (the
-            // space's, or a tab's own), and none of Magnetite's own pages.
-            let keeps =
-                |profile: &str| !(snapshot.profiles.iter()).any(|p| p.id == profile && p.ephemeral);
+            // As closed tabs (`is_private_tab` in magnetite): none of a
+            // profile that keeps nothing, the tab's own or else the space's,
+            // none of a profile of its own that is gone, and none of
+            // Magnetite's own pages.
             let space = &snapshot.spaces[found];
-            let recorded = keeps(&space.profile_id);
+            let profile = |id: &str| snapshot.profiles.iter().find(|p| p.id == id);
+            let recorded = |t: &&TabItem| match &t.profile_id {
+                Some(own) => profile(own).is_some_and(|p| !p.ephemeral),
+                None => profile(&space.profile_id).is_none_or(|p| !p.ephemeral),
+            };
             let tabs = (space.pinned.iter().flat_map(SidebarNode::tabs)).chain(&space.today);
             let gone: Vec<TabItem> = tabs
-                .filter(|t| recorded && t.profile_id.as_deref().is_none_or(keeps))
+                .filter(recorded)
                 .filter(|t| !t.url.starts_with("magnetite://"))
                 .cloned()
                 .collect();
@@ -582,6 +685,8 @@ pub fn apply_both(
             snapshot.spaces.remove(found);
             None
         }
+        // Dropped where it stands.
+        Change::MoveFavorite { item, before } if before.as_ref() == Some(item) => None,
         Change::MoveFavorite { item, before } => snapshot
             .order_favorite(item, before.as_deref())
             .then(|| item.clone()),
@@ -596,9 +701,14 @@ pub fn apply_both(
                 return None;
             }
             let space = snapshot.spaces.iter_mut().find(|s| &s.id == space)?;
+            // As the desktop names a folder without a name.
+            let title = match title.trim() {
+                "" => "Untitled",
+                title => title,
+            };
             let folder = SidebarNode::Folder(Folder {
                 id: item.clone(),
-                title: title.clone(),
+                title: title.to_string(),
                 icon: None,
                 children: Vec::new(),
                 smart: None,
@@ -623,7 +733,8 @@ pub fn apply_both(
                 (snapshot.spaces.iter_mut()).find(|s| in_tree(&s.pinned, item).is_some())?;
             let from = in_tree(&space.pinned, item)?;
             // What a smart folder lists is its service's, and stays there.
-            if from.in_smart {
+            // Dropped where it stands, it stays too.
+            if from.in_smart || before.as_ref() == Some(item) {
                 return None;
             }
             if let Some(target) = folder.as_deref() {
@@ -656,11 +767,15 @@ pub fn apply_both(
             url,
             title,
         } => {
+            // Made already, in whichever space it is now.
+            if snapshot.all_bookmarks().any(|b| &b.id == item) {
+                return None;
+            }
             let space = snapshot.spaces.iter_mut().find(|s| &s.id == space)?;
-            // Made already, or an address the space has saved.
+            // An address the space has saved.
             let saved = (space.bookmarks.iter())
                 .flat_map(SidebarNode::tabs)
-                .any(|b| &b.id == item || &b.url == url);
+                .any(|b| &b.url == url);
             if saved {
                 return None;
             }
@@ -1149,6 +1264,10 @@ mod tests {
         );
         // Made already: nothing waits to be shown.
         assert!(apply(&mut s, &icon).is_none() && apply(&mut s, &colour).is_none());
+        // A picture of its own, which the phone does not show, gives way to
+        // the glyph under it chosen again.
+        s.spaces[0].icon_image = Some("data:image/png;base64,AA==".into());
+        assert!(apply(&mut s, &icon).is_some() && s.spaces[0].icon_image.is_none());
         // None of its own again, and nothing for a space that is not there.
         let none = Change::SpaceColor {
             item: "s".into(),
@@ -1160,12 +1279,9 @@ mod tests {
             icon: None,
         };
         assert!(apply(&mut s, &gone).is_none());
-        // As it is listed for a desktop, which leaves an op it does not know alone.
-        let listed = serde_json::to_value(&none).unwrap();
-        assert_eq!(
-            listed,
-            serde_json::json!({"op": "space_color", "item": "s"})
-        );
+        // As it is kept on the phone.
+        let kept = serde_json::to_value(&none).unwrap();
+        assert_eq!(kept, serde_json::json!({"op": "space_color", "item": "s"}));
     }
 
     #[test]
@@ -1188,6 +1304,9 @@ mod tests {
         assert!(apply(&mut s, &to("t", None)).is_some());
         assert_eq!(ids(&s), ["s", "t"]);
         assert!(apply(&mut s, &to("s", Some("gone"))).is_some());
+        assert_eq!(ids(&s), ["t", "s"]);
+        // Dropped where it stands.
+        assert!(apply(&mut s, &to("t", Some("t"))).is_none());
         assert_eq!(ids(&s), ["t", "s"]);
     }
 
@@ -1248,6 +1367,107 @@ mod tests {
             7,
         );
         assert_eq!((s.spaces.len(), archive.len()), (1, 0));
+    }
+
+    #[test]
+    fn a_tab_of_a_profile_of_its_own_is_recorded_as_that_profile_keeps() {
+        let mut s = two_spaces();
+        s.profiles.push(magnetite_core::Profile {
+            id: "q".into(),
+            name: "Gone".into(),
+            is_default: false,
+            ephemeral: true,
+            isolated: false,
+            color: None,
+            other: Other::new(),
+        });
+        // A space of the profile that keeps nothing: its Today tab of a
+        // lasting profile is recorded; its pinned tab of a profile that is
+        // gone is not, as the desktop takes that one for private.
+        s.spaces[1].profile_id = "q".into();
+        s.spaces[1].today[0].profile_id = Some("p".into());
+        if let SidebarNode::Tab(t) = &mut s.spaces[1].pinned[0] {
+            t.profile_id = Some("gone".into());
+        }
+        let mut archive = Vec::new();
+        let remove = Change::RemoveSpace { item: "t".into() };
+        apply_both(&mut s, &mut archive, &remove, 7);
+        let recorded: Vec<&str> = archive.iter().map(|a| a.tab.id.as_str()).collect();
+        assert_eq!(recorded, ["n1"]);
+    }
+
+    fn edit(id: &str, change: Change) -> Edit {
+        Edit {
+            id: id.into(),
+            made_at: 1,
+            change,
+        }
+    }
+
+    #[test]
+    fn a_desktop_is_asked_only_for_what_it_makes_and_can_find() {
+        let pending = [
+            edit("pin", pin("p")),
+            edit(
+                "close",
+                Change::Close {
+                    space: "s".into(),
+                    item: "c".into(),
+                    url: "https://c.example/".into(),
+                    title: "C".into(),
+                },
+            ),
+            edit(
+                "space",
+                Change::NewSpace {
+                    item: "s9".into(),
+                    title: "Trip".into(),
+                    icon: None,
+                },
+            ),
+            edit(
+                "icon",
+                Change::SpaceIcon {
+                    item: "s9".into(),
+                    icon: Some("plane".into()),
+                },
+            ),
+            edit("back", Change::Restore { item: "old".into() }),
+            edit(
+                "rename",
+                Change::Rename {
+                    item: "old".into(),
+                    title: "Old".into(),
+                },
+            ),
+            edit("remove", Change::Remove { item: "f1".into() }),
+            edit(
+                "folder",
+                Change::NewFolder {
+                    space: "s".into(),
+                    item: "n".into(),
+                    title: "New".into(),
+                    parent: None,
+                },
+            ),
+            edit(
+                "name",
+                Change::Rename {
+                    item: "n".into(),
+                    title: "Docs 2".into(),
+                },
+            ),
+            edit("pin2", pin("p2")),
+            edit("move", moved("p2", Some("n"), None)),
+        ];
+        let listed: Vec<&str> = (for_desktop(&pending).iter())
+            .map(|e| e.id.as_str())
+            .collect();
+        // Not what no desktop makes; not the space the phone gives an icon,
+        // nor the rename of the tab the phone brings back or of the folder it
+        // makes, nor the pin it moves into that folder. A pin into the space
+        // a tab was closed in is listed.
+        assert_eq!(listed, ["pin", "remove"]);
     }
 
     /// The pinned tree of the first space as its outline: `d[t1 x]`.
@@ -1317,6 +1537,9 @@ mod tests {
         assert!(apply(&mut s, &to("f3", None)).is_some());
         assert_eq!(ids(&s), ["f1", "f2", "f3"]);
         assert!(apply(&mut s, &to("gone", None)).is_none());
+        // Dropped where it stands.
+        assert!(apply(&mut s, &to("f1", Some("f1"))).is_none());
+        assert_eq!(ids(&s), ["f1", "f2", "f3"]);
     }
 
     #[test]
@@ -1353,6 +1576,18 @@ mod tests {
         // Out to the top again, last.
         assert!(apply(&mut s, &moved("t1", None, None)).is_some());
         assert_eq!(tree(&s), "top[] d[n[] in[]] t1");
+        // Dropped where it stands.
+        assert!(apply(&mut s, &moved("top", None, Some("top"))).is_none());
+        assert_eq!(tree(&s), "top[] d[n[] in[]] t1");
+        // Without a name, as the desktop names one.
+        let unnamed = Change::NewFolder {
+            space: "s".into(),
+            item: "u".into(),
+            title: " ".into(),
+            parent: None,
+        };
+        apply(&mut s, &unnamed);
+        assert_eq!(title_of(&s, "u"), Some("Untitled"));
     }
 
     #[test]
@@ -1418,6 +1653,13 @@ mod tests {
         assert!(apply(&mut s, &save("b2", "https://two.example/")).is_none());
         assert!(apply(&mut s, &save("b3", "https://one.example/")).is_none());
         assert!(apply(&mut s, &save("b4", "https://x.example/")).is_some());
+        // Made again after a desktop moved it to another space: still once.
+        let mut moved = two_spaces();
+        apply(&mut moved, &save("b6", "https://z.example/"));
+        let b6 = moved.spaces[0].bookmarks.remove(0);
+        moved.spaces[1].bookmarks.push(b6);
+        assert!(apply(&mut moved, &save("b6", "https://z.example/")).is_none());
+        assert_eq!(moved.all_bookmarks().filter(|b| b.id == "b6").count(), 1);
         let none = Change::Bookmark {
             space: "gone".into(),
             item: "b5".into(),
