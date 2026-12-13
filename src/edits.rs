@@ -236,7 +236,8 @@ impl Change {
             | Change::SpaceIcon { item, .. }
             | Change::SpaceColor { item, .. }
             | Change::RemoveSpace { item }
-            | Change::RemoveBookmark { item } => vec![Some(item)],
+            | Change::RemoveBookmark { item }
+            | Change::RemoveFolder { item } => vec![Some(item)],
         };
         named.into_iter().flatten().map(String::as_str).collect()
     }
@@ -260,7 +261,8 @@ impl Change {
             | Change::RemoveSpace { .. }
             | Change::MoveFavorite { .. }
             | Change::MovePinned { .. }
-            | Change::RemoveBookmark { .. } => None,
+            | Change::RemoveBookmark { .. }
+            | Change::RemoveFolder { .. } => None,
         }
     }
 }
@@ -1487,18 +1489,31 @@ mod tests {
     #[test]
     fn a_removed_folder_leaves_what_it_held_where_it_was() {
         let mut s = snapshot();
-        // Folder "d" holds "t1"; "t2" follows it.
-        let before = outline(&s.spaces[0].pinned);
-        assert_eq!(before[0], (0, "d".to_string()));
-        apply(&mut s, &Change::RemoveFolder { item: "d".into() });
-        let after = outline(&s.spaces[0].pinned);
-        assert!(after.iter().all(|(depth, id)| *depth == 0 && id != "d"));
-        assert_eq!(after.len(), before.len() - 1);
-        assert_eq!(after[0].1, before[1].1);
+        let x = Change::NewFolder {
+            space: "s".into(),
+            item: "x".into(),
+            title: "X".into(),
+            parent: None,
+        };
+        apply(&mut s, &x);
+        assert_eq!(tree(&s), "d[t1] x[]");
+        let remove = |item: &str| Change::RemoveFolder { item: item.into() };
+        apply(&mut s, &remove("d"));
+        assert_eq!(tree(&s), "t1 x[]");
         // A tab is no folder: nothing goes.
-        let tab = after[0].1.clone();
-        apply(&mut s, &Change::RemoveFolder { item: tab });
-        assert_eq!(outline(&s.spaces[0].pinned), after);
+        apply(&mut s, &remove("t1"));
+        assert_eq!(tree(&s), "t1 x[]");
+        // A smart folder stays: what it lists is its service's.
+        let SidebarNode::Folder(x) = &mut s.spaces[0].pinned[1] else {
+            panic!("a folder")
+        };
+        x.smart = serde_json::from_value(serde_json::json!({
+            "source": {"service": "youtrack", "url": "https://example.org", "query": "for: me"},
+            "limit": 20, "refresh_minutes": 15, "items": [], "filled": false, "sort": "newest"
+        }))
+        .unwrap();
+        apply(&mut s, &remove("x"));
+        assert_eq!(tree(&s), "t1 x[]");
     }
 
     fn moved(item: &str, folder: Option<&str>, before: Option<&str>) -> Change {
