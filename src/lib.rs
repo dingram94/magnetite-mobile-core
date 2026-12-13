@@ -300,6 +300,39 @@ pub fn move_pinned(
     )
 }
 
+/// Save `url` as a bookmark of `space`, first of its bookmarks. An address
+/// the space has a bookmark of already is not saved twice. Nothing is kept
+/// for a space the chain does not have, such as the phone's private one.
+#[uniffi::export]
+pub fn add_bookmark(
+    dir: String,
+    space: String,
+    url: String,
+    title: String,
+) -> Result<Option<Sidebar>, SyncError> {
+    let url = web_address(&url)?;
+    if !chain::has_space(Path::new(&dir), &space) {
+        return Ok(chain::cached(Path::new(&dir)));
+    }
+    let id = edits::new_id();
+    change(
+        &dir,
+        edits::Change::Bookmark {
+            space,
+            item: id,
+            url,
+            title,
+        },
+    )
+}
+
+/// Remove bookmark `item`, for good: a bookmark leaves no record in the
+/// archive.
+#[uniffi::export]
+pub fn remove_bookmark(dir: String, item: String) -> Result<Option<Sidebar>, SyncError> {
+    change(&dir, edits::Change::RemoveBookmark { item })
+}
+
 /// Unpin pinned tab `item`, or remove favorite `item`. It goes to the
 /// archive.
 #[uniffi::export]

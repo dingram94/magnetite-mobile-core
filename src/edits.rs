@@ -148,6 +148,18 @@ pub enum Change {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before: Option<String>,
     },
+    /// A new bookmark `item` of `space`, first of its bookmarks, as a
+    /// desktop adds one; not for an address the space has a bookmark of
+    /// already. As `Restore`.
+    Bookmark {
+        space: String,
+        item: String,
+        url: String,
+        title: String,
+    },
+    /// Bookmark `item` goes, for good: a bookmark leaves no record. As
+    /// `Restore`.
+    RemoveBookmark { item: String },
 }
 
 impl Change {
@@ -168,7 +180,9 @@ impl Change {
             | Change::RemoveSpace { item }
             | Change::MoveFavorite { item, .. }
             | Change::NewFolder { item, .. }
-            | Change::MovePinned { item, .. } => item,
+            | Change::MovePinned { item, .. }
+            | Change::Bookmark { item, .. }
+            | Change::RemoveBookmark { item } => item,
         }
     }
 
@@ -192,7 +206,8 @@ impl Change {
         let named = match self {
             Change::Pin { space, item, .. }
             | Change::Favorite { space, item, .. }
-            | Change::Close { space, item, .. } => vec![Some(item), Some(space)],
+            | Change::Close { space, item, .. }
+            | Change::Bookmark { space, item, .. } => vec![Some(item), Some(space)],
             Change::MoveSpace { item, before } | Change::MoveFavorite { item, before } => {
                 vec![Some(item), before.as_ref()]
             }
@@ -214,7 +229,8 @@ impl Change {
             | Change::Forget { item }
             | Change::SpaceIcon { item, .. }
             | Change::SpaceColor { item, .. }
-            | Change::RemoveSpace { item } => vec![Some(item)],
+            | Change::RemoveSpace { item }
+            | Change::RemoveBookmark { item } => vec![Some(item)],
         };
         named.into_iter().flatten().map(String::as_str).collect()
     }
@@ -226,7 +242,8 @@ impl Change {
             | Change::Favorite { item, .. }
             | Change::NewSpace { item, .. }
             | Change::Restore { item }
-            | Change::NewFolder { item, .. } => Some(item),
+            | Change::NewFolder { item, .. }
+            | Change::Bookmark { item, .. } => Some(item),
             Change::Rename { .. }
             | Change::Remove { .. }
             | Change::Forget { .. }
@@ -236,7 +253,8 @@ impl Change {
             | Change::MoveSpace { .. }
             | Change::RemoveSpace { .. }
             | Change::MoveFavorite { .. }
-            | Change::MovePinned { .. } => None,
+            | Change::MovePinned { .. }
+            | Change::RemoveBookmark { .. } => None,
         }
     }
 }
@@ -737,6 +755,42 @@ pub fn apply_both(
             list.insert(to, node);
             (outline(&space.pinned) != was).then(|| item.clone())
         }
+        Change::Bookmark {
+            space,
+            item,
+            url,
+            title,
+        } => {
+            // Made already, in whichever space it is now.
+            if snapshot.all_bookmarks().any(|b| &b.id == item) {
+                return None;
+            }
+            let space = snapshot.spaces.iter_mut().find(|s| &s.id == space)?;
+            // An address the space has saved.
+            let saved = (space.bookmarks.iter())
+                .flat_map(SidebarNode::tabs)
+                .any(|b| &b.url == url);
+            if saved {
+                return None;
+            }
+            let bookmark = TabItem {
+                created_at: Some(at),
+                ..TabItem::new(item, url, title)
+            };
+            space.bookmarks.insert(0, SidebarNode::Tab(bookmark));
+            Some(item.clone())
+        }
+        Change::RemoveBookmark { item } => {
+            for space in &mut snapshot.spaces {
+                let is_bookmark = (space.bookmarks.iter())
+                    .flat_map(SidebarNode::tabs)
+                    .any(|b| &b.id == item);
+                if is_bookmark {
+                    remove_from_tree(&mut space.bookmarks, item);
+                }
+            }
+            None
+        }
     }
 }
 
@@ -865,7 +919,9 @@ fn shows(snapshot: &SidebarSnapshot, change: &Change) -> bool {
         | Change::RemoveSpace { .. }
         | Change::MoveFavorite { .. }
         | Change::NewFolder { .. }
-        | Change::MovePinned { .. } => true,
+        | Change::MovePinned { .. }
+        | Change::Bookmark { .. }
+        | Change::RemoveBookmark { .. } => true,
     }
 }
 
@@ -1535,5 +1591,56 @@ mod tests {
         // A folder asked for inside it is made at the top.
         assert!(apply(&mut s, &folder("x", Some("d"))).is_some());
         assert_eq!(tree(&s), format!("{before} x[]"));
+    }
+
+    #[test]
+    fn a_bookmark_is_saved_once_first_of_its_space_and_removed_for_good() {
+        let mut s = snapshot();
+        let save = |item: &str, url: &str| Change::Bookmark {
+            space: "s".into(),
+            item: item.into(),
+            url: url.into(),
+            title: "Read".into(),
+        };
+        let urls = |s: &SidebarSnapshot| -> Vec<String> {
+            let saved = s.spaces[0].bookmarks.iter().flat_map(SidebarNode::tabs);
+            saved.map(|b| b.url.clone()).collect()
+        };
+        assert_eq!(
+            apply(&mut s, &save("b1", "https://one.example/")).as_deref(),
+            Some("b1")
+        );
+        assert_eq!(
+            apply(&mut s, &save("b2", "https://two.example/")).as_deref(),
+            Some("b2")
+        );
+        assert_eq!(urls(&s), ["https://two.example/", "https://one.example/"]);
+        // Made once, and no second bookmark of an address.
+        assert!(apply(&mut s, &save("b2", "https://two.example/")).is_none());
+        assert!(apply(&mut s, &save("b3", "https://one.example/")).is_none());
+        assert!(apply(&mut s, &save("b4", "https://x.example/")).is_some());
+        // Made again after a desktop moved it to another space: still once.
+        let mut moved = two_spaces();
+        apply(&mut moved, &save("b6", "https://z.example/"));
+        let b6 = moved.spaces[0].bookmarks.remove(0);
+        moved.spaces[1].bookmarks.push(b6);
+        assert!(apply(&mut moved, &save("b6", "https://z.example/")).is_none());
+        assert_eq!(moved.all_bookmarks().filter(|b| b.id == "b6").count(), 1);
+        let none = Change::Bookmark {
+            space: "gone".into(),
+            item: "b5".into(),
+            url: "https://y.example/".into(),
+            title: String::new(),
+        };
+        assert!(apply(&mut s, &none).is_none());
+
+        let mut archive = Vec::new();
+        let remove = |item: &str| Change::RemoveBookmark { item: item.into() };
+        apply_both(&mut s, &mut archive, &remove("b2"), 7);
+        // Not a pinned tab of that name: only a bookmark goes.
+        apply_both(&mut s, &mut archive, &remove("t1"), 7);
+        assert_eq!(urls(&s), ["https://x.example/", "https://one.example/"]);
+        assert!(archive.is_empty(), "a bookmark leaves no record");
+        assert!(find_tab(&s, "t1"));
     }
 }
