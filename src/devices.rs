@@ -153,14 +153,13 @@ pub fn exchange(
         }
         // This phone's changes to the sidebar and archive, written by itself
         // only now: one a desktop made already is not made again, over what
-        // changed there since. What does not go through stays listed, for a
-        // desktop to make.
+        // changed there since. Of what does not go through, a desktop is
+        // asked to make what it knows (`edits::for_desktop`); nothing else
+        // leaves the phone, such as a closed tab's page address.
         crate::chain::write_changes(server, secret, dir).ok();
-        // Not a closed tab: no desktop makes that change, and its page's
-        // address goes to the chain's archive only, when the chain takes it.
-        let edits: Vec<serde_json::Value> = edits::pending(dir)?
-            .iter()
-            .filter(|e| !matches!(e.change, edits::Change::Close { .. }))
+        let pending = edits::pending(dir)?;
+        let edits: Vec<serde_json::Value> = edits::for_desktop(&pending)
+            .into_iter()
             .filter_map(|e| serde_json::to_value(e).ok())
             .collect();
 
