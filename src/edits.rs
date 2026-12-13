@@ -29,7 +29,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use magnetite_core::archive::ArchivedTab;
-use magnetite_core::{Color, Favorite, Other, SidebarNode, SidebarSnapshot, Space, TabItem};
+use magnetite_core::sidebar::remove_from_tree;
+use magnetite_core::{
+    Color, Favorite, Folder, Other, SidebarNode, SidebarSnapshot, Space, TabItem,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::SyncError;
@@ -115,6 +118,36 @@ pub enum Change {
     /// tabs go to the archive like closed ones, its bookmarks go with it.
     /// Never the last space. As `Restore`.
     RemoveSpace { item: String },
+    /// Favorite `item` goes before favorite `before` among the favorites of
+    /// all profiles; last without one, or with one that is gone. Its
+    /// profile stays. As `Restore`.
+    MoveFavorite {
+        item: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
+    },
+    /// A new folder `item` named `title`, last in the pinned tree of
+    /// `space`, or last in its folder `parent`. As `Restore`.
+    NewFolder {
+        space: String,
+        item: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
+    },
+    /// Pinned tab or folder `item` goes into folder `folder` of its space
+    /// (none: the top of the pinned tree), before `before` there; last
+    /// without one, or with one that is not there. A folder does not go
+    /// into itself or deeper than a desktop takes one (`MAX_DEPTH`), and
+    /// nothing goes into a smart folder or out of one: that one lists what
+    /// its service has. As `Restore`.
+    MovePinned {
+        item: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
+    },
 }
 
 impl Change {
@@ -132,7 +165,10 @@ impl Change {
             | Change::SpaceIcon { item, .. }
             | Change::SpaceColor { item, .. }
             | Change::MoveSpace { item, .. }
-            | Change::RemoveSpace { item } => item,
+            | Change::RemoveSpace { item }
+            | Change::MoveFavorite { item, .. }
+            | Change::NewFolder { item, .. }
+            | Change::MovePinned { item, .. } => item,
         }
     }
 
@@ -151,13 +187,26 @@ impl Change {
     }
 
     /// The items and spaces the change names: its item, the space it is
-    /// made in, the one it goes before.
+    /// made in, the folder it goes into, the one it goes before.
     fn names(&self) -> Vec<&str> {
         let named = match self {
             Change::Pin { space, item, .. }
             | Change::Favorite { space, item, .. }
             | Change::Close { space, item, .. } => vec![Some(item), Some(space)],
-            Change::MoveSpace { item, before } => vec![Some(item), before.as_ref()],
+            Change::MoveSpace { item, before } | Change::MoveFavorite { item, before } => {
+                vec![Some(item), before.as_ref()]
+            }
+            Change::NewFolder {
+                space,
+                item,
+                parent,
+                ..
+            } => vec![Some(item), Some(space), parent.as_ref()],
+            Change::MovePinned {
+                item,
+                folder,
+                before,
+            } => vec![Some(item), folder.as_ref(), before.as_ref()],
             Change::NewSpace { item, .. }
             | Change::Rename { item, .. }
             | Change::Remove { item }
@@ -176,7 +225,8 @@ impl Change {
             Change::Pin { item, .. }
             | Change::Favorite { item, .. }
             | Change::NewSpace { item, .. }
-            | Change::Restore { item } => Some(item),
+            | Change::Restore { item }
+            | Change::NewFolder { item, .. } => Some(item),
             Change::Rename { .. }
             | Change::Remove { .. }
             | Change::Forget { .. }
@@ -184,7 +234,9 @@ impl Change {
             | Change::SpaceIcon { .. }
             | Change::SpaceColor { .. }
             | Change::MoveSpace { .. }
-            | Change::RemoveSpace { .. } => None,
+            | Change::RemoveSpace { .. }
+            | Change::MoveFavorite { .. }
+            | Change::MovePinned { .. } => None,
         }
     }
 }
@@ -609,7 +661,178 @@ pub fn apply_both(
             snapshot.spaces.remove(found);
             None
         }
+        // Dropped where it stands.
+        Change::MoveFavorite { item, before } if before.as_ref() == Some(item) => None,
+        Change::MoveFavorite { item, before } => snapshot
+            .order_favorite(item, before.as_deref())
+            .then(|| item.clone()),
+        Change::NewFolder {
+            space,
+            item,
+            title,
+            parent,
+        } => {
+            let there = |s: &Space| in_tree(&s.pinned, item).is_some();
+            if snapshot.spaces.iter().any(there) {
+                return None;
+            }
+            let space = snapshot.spaces.iter_mut().find(|s| &s.id == space)?;
+            // As the desktop names a folder without a name.
+            let title = match title.trim() {
+                "" => "Untitled",
+                title => title,
+            };
+            let folder = SidebarNode::Folder(Folder {
+                id: item.clone(),
+                title: title.to_string(),
+                icon: None,
+                children: Vec::new(),
+                smart: None,
+                other: Other::new(),
+            });
+            // A parent that is gone, smart or as deep as folders go: the top.
+            let takes = (parent.as_deref())
+                .and_then(|p| in_tree(&space.pinned, p))
+                .is_some_and(|at| !at.smart && at.is_folder && at.depth < MAX_DEPTH);
+            match parent.as_deref().filter(|_| takes) {
+                Some(p) => folder_mut(&mut space.pinned, p)?.children.push(folder),
+                None => space.pinned.push(folder),
+            }
+            Some(item.clone())
+        }
+        Change::MovePinned {
+            item,
+            folder,
+            before,
+        } => {
+            let space =
+                (snapshot.spaces.iter_mut()).find(|s| in_tree(&s.pinned, item).is_some())?;
+            let from = in_tree(&space.pinned, item)?;
+            // What a smart folder lists is its service's, and stays there.
+            // Dropped where it stands, it stays too.
+            if from.in_smart || before.as_ref() == Some(item) {
+                return None;
+            }
+            if let Some(target) = folder.as_deref() {
+                let to = in_tree(&space.pinned, target)?;
+                // Not into itself, or into a folder inside it.
+                let inside = in_tree(&space.pinned, item)
+                    .is_some_and(|_| holds(&space.pinned, item, target));
+                if !to.is_folder || to.smart || to.in_smart || inside || target == item {
+                    return None;
+                }
+                if from.is_folder && to.depth + from.height > MAX_DEPTH {
+                    return None;
+                }
+            }
+            let was = outline(&space.pinned);
+            let node = remove_from_tree(&mut space.pinned, item)?;
+            let list = match folder.as_deref() {
+                Some(target) => &mut folder_mut(&mut space.pinned, target)?.children,
+                None => &mut space.pinned,
+            };
+            let to = (before.as_deref())
+                .and_then(|b| list.iter().position(|n| node_id(n) == b))
+                .unwrap_or(list.len());
+            list.insert(to, node);
+            (outline(&space.pinned) != was).then(|| item.clone())
+        }
     }
+}
+
+/// As deep as a desktop lets folders go (`MAX_DEPTH` in
+/// `crates/app/src/state/folders.rs` of magnetite).
+const MAX_DEPTH: usize = 32;
+
+/// Where a pinned tab or folder stands in a pinned tree.
+struct Place {
+    is_folder: bool,
+    /// A folder: how deep it stands, one at the top of the tree being 1.
+    depth: usize,
+    /// A folder: how many folders deep it goes itself, one without folders being 1.
+    height: usize,
+    /// A folder: a smart one.
+    smart: bool,
+    /// In a smart folder, at any depth.
+    in_smart: bool,
+}
+
+fn node_id(node: &SidebarNode) -> &str {
+    match node {
+        SidebarNode::Tab(t) => &t.id,
+        SidebarNode::Folder(f) => &f.id,
+    }
+}
+
+fn height(node: &SidebarNode) -> usize {
+    match node {
+        SidebarNode::Tab(_) => 0,
+        SidebarNode::Folder(f) => 1 + f.children.iter().map(height).max().unwrap_or(0),
+    }
+}
+
+/// Pinned tab or folder `id` in `nodes`, if it is there.
+fn in_tree(nodes: &[SidebarNode], id: &str) -> Option<Place> {
+    fn find(nodes: &[SidebarNode], id: &str, depth: usize, in_smart: bool) -> Option<Place> {
+        nodes.iter().find_map(|node| {
+            if node_id(node) == id {
+                let smart = matches!(node, SidebarNode::Folder(f) if f.smart.is_some());
+                return Some(Place {
+                    is_folder: matches!(node, SidebarNode::Folder(_)),
+                    depth,
+                    height: height(node),
+                    smart,
+                    in_smart,
+                });
+            }
+            match node {
+                SidebarNode::Folder(f) => {
+                    find(&f.children, id, depth + 1, in_smart || f.smart.is_some())
+                }
+                SidebarNode::Tab(_) => None,
+            }
+        })
+    }
+    find(nodes, id, 1, false)
+}
+
+/// Whether folder `outer` of `nodes` holds `inner`, at any depth.
+fn holds(nodes: &[SidebarNode], outer: &str, inner: &str) -> bool {
+    nodes.iter().any(|node| match node {
+        SidebarNode::Folder(f) if f.id == outer => in_tree(&f.children, inner).is_some(),
+        SidebarNode::Folder(f) => holds(&f.children, outer, inner),
+        SidebarNode::Tab(_) => false,
+    })
+}
+
+fn folder_mut<'a>(nodes: &'a mut [SidebarNode], id: &str) -> Option<&'a mut Folder> {
+    for node in nodes {
+        if let SidebarNode::Folder(f) = node {
+            if f.id == id {
+                return Some(f);
+            }
+            if let Some(found) = folder_mut(&mut f.children, id) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// The ids of a pinned tree with how deep each stands: two trees with the
+/// same outline have everything at the same place.
+fn outline(nodes: &[SidebarNode]) -> Vec<(usize, String)> {
+    fn walk(nodes: &[SidebarNode], depth: usize, out: &mut Vec<(usize, String)>) {
+        for node in nodes {
+            out.push((depth, node_id(node).to_string()));
+            if let SidebarNode::Folder(f) = node {
+                walk(&f.children, depth + 1, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(nodes, 0, &mut out);
+    out
 }
 
 /// Whether a tab closed in `space` leaves a record: only one of a space the
@@ -639,7 +862,10 @@ fn shows(snapshot: &SidebarSnapshot, change: &Change) -> bool {
         | Change::SpaceIcon { .. }
         | Change::SpaceColor { .. }
         | Change::MoveSpace { .. }
-        | Change::RemoveSpace { .. } => true,
+        | Change::RemoveSpace { .. }
+        | Change::MoveFavorite { .. }
+        | Change::NewFolder { .. }
+        | Change::MovePinned { .. } => true,
     }
 }
 
@@ -1142,13 +1368,172 @@ mod tests {
                 },
             ),
             edit("remove", Change::Remove { item: "f1".into() }),
+            edit(
+                "folder",
+                Change::NewFolder {
+                    space: "s".into(),
+                    item: "n".into(),
+                    title: "New".into(),
+                    parent: None,
+                },
+            ),
+            edit(
+                "name",
+                Change::Rename {
+                    item: "n".into(),
+                    title: "Docs 2".into(),
+                },
+            ),
+            edit("pin2", pin("p2")),
+            edit("move", moved("p2", Some("n"), None)),
         ];
         let listed: Vec<&str> = (for_desktop(&pending).iter())
             .map(|e| e.id.as_str())
             .collect();
         // Not what no desktop makes; not the space the phone gives an icon,
-        // nor the rename of the tab the phone brings back. A pin into the
-        // space a tab was closed in is listed.
+        // nor the rename of the tab the phone brings back or of the folder it
+        // makes, nor the pin it moves into that folder. A pin into the space
+        // a tab was closed in is listed.
         assert_eq!(listed, ["pin", "remove"]);
+    }
+
+    /// The pinned tree of the first space as its outline: `d[t1 x]`.
+    fn tree(s: &SidebarSnapshot) -> String {
+        fn of(nodes: &[SidebarNode]) -> String {
+            let parts: Vec<String> = (nodes.iter())
+                .map(|n| match n {
+                    SidebarNode::Tab(t) => t.id.clone(),
+                    SidebarNode::Folder(f) => format!("{}[{}]", f.id, of(&f.children)),
+                })
+                .collect();
+            parts.join(" ")
+        }
+        of(&s.spaces[0].pinned)
+    }
+
+    fn moved(item: &str, folder: Option<&str>, before: Option<&str>) -> Change {
+        Change::MovePinned {
+            item: item.into(),
+            folder: folder.map(Into::into),
+            before: before.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn a_favorite_is_sorted_among_all_of_them() {
+        let mut s = snapshot();
+        for id in ["f2", "f3"] {
+            s.favorites.push(Favorite {
+                profile_id: "q".into(),
+                tab: TabItem::new(id, "https://b.example/", "B"),
+            });
+        }
+        let ids = |s: &SidebarSnapshot| s.favorite_ids_in_order();
+        let to = |item: &str, before: Option<&str>| Change::MoveFavorite {
+            item: item.into(),
+            before: before.map(Into::into),
+        };
+        assert_eq!(apply(&mut s, &to("f3", Some("f1"))).as_deref(), Some("f3"));
+        assert_eq!(ids(&s), ["f3", "f1", "f2"]);
+        assert_eq!(
+            s.favorite_profile("f3").map(String::as_str),
+            Some("q"),
+            "its profile stays"
+        );
+        assert!(
+            apply(&mut s, &to("f3", Some("f1"))).is_none(),
+            "it stands there"
+        );
+        assert!(apply(&mut s, &to("f3", None)).is_some());
+        assert_eq!(ids(&s), ["f1", "f2", "f3"]);
+        assert!(apply(&mut s, &to("gone", None)).is_none());
+        // Dropped where it stands.
+        assert!(apply(&mut s, &to("f1", Some("f1"))).is_none());
+        assert_eq!(ids(&s), ["f1", "f2", "f3"]);
+    }
+
+    #[test]
+    fn a_new_folder_stands_last_and_takes_what_is_moved_into_it() {
+        let mut s = snapshot();
+        let folder = |item: &str, parent: Option<&str>| Change::NewFolder {
+            space: "s".into(),
+            item: item.into(),
+            title: "New".into(),
+            parent: parent.map(Into::into),
+        };
+        assert_eq!(apply(&mut s, &folder("n", None)).as_deref(), Some("n"));
+        assert!(apply(&mut s, &folder("n", None)).is_none(), "made once");
+        assert_eq!(
+            apply(&mut s, &folder("in", Some("d"))).as_deref(),
+            Some("in")
+        );
+        // A parent that is not there: at the top.
+        assert!(apply(&mut s, &folder("top", Some("gone"))).is_some());
+        assert_eq!(tree(&s), "d[t1 in[]] n[] top[]");
+
+        // A tab into a folder, a folder before another, a folder into a folder.
+        assert_eq!(
+            apply(&mut s, &moved("t1", Some("n"), None)).as_deref(),
+            Some("t1")
+        );
+        assert!(
+            apply(&mut s, &moved("t1", Some("n"), None)).is_none(),
+            "it stands there"
+        );
+        assert!(apply(&mut s, &moved("top", None, Some("d"))).is_some());
+        assert!(apply(&mut s, &moved("n", Some("d"), Some("in"))).is_some());
+        assert_eq!(tree(&s), "top[] d[n[t1] in[]]");
+        // Out to the top again, last.
+        assert!(apply(&mut s, &moved("t1", None, None)).is_some());
+        assert_eq!(tree(&s), "top[] d[n[] in[]] t1");
+        // Dropped where it stands.
+        assert!(apply(&mut s, &moved("top", None, Some("top"))).is_none());
+        assert_eq!(tree(&s), "top[] d[n[] in[]] t1");
+        // Without a name, as the desktop names one.
+        let unnamed = Change::NewFolder {
+            space: "s".into(),
+            item: "u".into(),
+            title: " ".into(),
+            parent: None,
+        };
+        apply(&mut s, &unnamed);
+        assert_eq!(title_of(&s, "u"), Some("Untitled"));
+    }
+
+    #[test]
+    fn a_folder_does_not_go_into_itself_and_a_smart_folder_keeps_what_it_lists() {
+        let mut s = snapshot();
+        let folder = |item: &str, parent: Option<&str>| Change::NewFolder {
+            space: "s".into(),
+            item: item.into(),
+            title: "New".into(),
+            parent: parent.map(Into::into),
+        };
+        apply(&mut s, &folder("in", Some("d")));
+        let before = tree(&s);
+        assert!(apply(&mut s, &moved("d", Some("d"), None)).is_none());
+        assert!(apply(&mut s, &moved("d", Some("in"), None)).is_none());
+        assert!(apply(&mut s, &moved("t1", Some("gone"), None)).is_none());
+        assert!(apply(&mut s, &moved("gone", None, None)).is_none());
+        assert_eq!(tree(&s), before);
+
+        // A smart folder: nothing into it, nothing out of it, no folder made in it.
+        let SidebarNode::Folder(d) = &mut s.spaces[0].pinned[0] else {
+            panic!("a folder")
+        };
+        d.smart = serde_json::from_value(serde_json::json!({
+            "source": {"service": "youtrack", "url": "https://example.org", "query": "for: me"},
+            "limit": 20, "refresh_minutes": 15, "items": [], "filled": false, "sort": "newest"
+        }))
+        .unwrap();
+        apply(&mut s, &folder("n", None));
+        let before = tree(&s);
+        assert!(apply(&mut s, &moved("t1", None, None)).is_none());
+        assert!(apply(&mut s, &moved("n", Some("d"), None)).is_none());
+        assert!(apply(&mut s, &moved("n", Some("in"), None)).is_none());
+        assert_eq!(tree(&s), before);
+        // A folder asked for inside it is made at the top.
+        assert!(apply(&mut s, &folder("x", Some("d"))).is_some());
+        assert_eq!(tree(&s), format!("{before} x[]"));
     }
 }
