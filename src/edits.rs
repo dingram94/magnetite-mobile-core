@@ -187,13 +187,26 @@ impl Change {
     }
 
     /// The items and spaces the change names: its item, the space it is
-    /// made in, the one it goes before.
+    /// made in, the folder it goes into, the one it goes before.
     fn names(&self) -> Vec<&str> {
         let named = match self {
             Change::Pin { space, item, .. }
             | Change::Favorite { space, item, .. }
             | Change::Close { space, item, .. } => vec![Some(item), Some(space)],
-            Change::MoveSpace { item, before } => vec![Some(item), before.as_ref()],
+            Change::MoveSpace { item, before } | Change::MoveFavorite { item, before } => {
+                vec![Some(item), before.as_ref()]
+            }
+            Change::NewFolder {
+                space,
+                item,
+                parent,
+                ..
+            } => vec![Some(item), Some(space), parent.as_ref()],
+            Change::MovePinned {
+                item,
+                folder,
+                before,
+            } => vec![Some(item), folder.as_ref(), before.as_ref()],
             Change::NewSpace { item, .. }
             | Change::Rename { item, .. }
             | Change::Remove { item }
@@ -212,7 +225,8 @@ impl Change {
             Change::Pin { item, .. }
             | Change::Favorite { item, .. }
             | Change::NewSpace { item, .. }
-            | Change::Restore { item } => Some(item),
+            | Change::Restore { item }
+            | Change::NewFolder { item, .. } => Some(item),
             Change::Rename { .. }
             | Change::Remove { .. }
             | Change::Forget { .. }
@@ -220,7 +234,9 @@ impl Change {
             | Change::SpaceIcon { .. }
             | Change::SpaceColor { .. }
             | Change::MoveSpace { .. }
-            | Change::RemoveSpace { .. } => None,
+            | Change::RemoveSpace { .. }
+            | Change::MoveFavorite { .. }
+            | Change::MovePinned { .. } => None,
         }
     }
 }
@@ -645,6 +661,8 @@ pub fn apply_both(
             snapshot.spaces.remove(found);
             None
         }
+        // Dropped where it stands.
+        Change::MoveFavorite { item, before } if before.as_ref() == Some(item) => None,
         Change::MoveFavorite { item, before } => snapshot
             .order_favorite(item, before.as_deref())
             .then(|| item.clone()),
@@ -659,9 +677,14 @@ pub fn apply_both(
                 return None;
             }
             let space = snapshot.spaces.iter_mut().find(|s| &s.id == space)?;
+            // As the desktop names a folder without a name.
+            let title = match title.trim() {
+                "" => "Untitled",
+                title => title,
+            };
             let folder = SidebarNode::Folder(Folder {
                 id: item.clone(),
-                title: title.clone(),
+                title: title.to_string(),
                 icon: None,
                 children: Vec::new(),
                 smart: None,
@@ -686,7 +709,8 @@ pub fn apply_both(
                 (snapshot.spaces.iter_mut()).find(|s| in_tree(&s.pinned, item).is_some())?;
             let from = in_tree(&space.pinned, item)?;
             // What a smart folder lists is its service's, and stays there.
-            if from.in_smart {
+            // Dropped where it stands, it stays too.
+            if from.in_smart || before.as_ref() == Some(item) {
                 return None;
             }
             if let Some(target) = folder.as_deref() {
@@ -1344,13 +1368,32 @@ mod tests {
                 },
             ),
             edit("remove", Change::Remove { item: "f1".into() }),
+            edit(
+                "folder",
+                Change::NewFolder {
+                    space: "s".into(),
+                    item: "n".into(),
+                    title: "New".into(),
+                    parent: None,
+                },
+            ),
+            edit(
+                "name",
+                Change::Rename {
+                    item: "n".into(),
+                    title: "Docs 2".into(),
+                },
+            ),
+            edit("pin2", pin("p2")),
+            edit("move", moved("p2", Some("n"), None)),
         ];
         let listed: Vec<&str> = (for_desktop(&pending).iter())
             .map(|e| e.id.as_str())
             .collect();
         // Not what no desktop makes; not the space the phone gives an icon,
-        // nor the rename of the tab the phone brings back. A pin into the
-        // space a tab was closed in is listed.
+        // nor the rename of the tab the phone brings back or of the folder it
+        // makes, nor the pin it moves into that folder. A pin into the space
+        // a tab was closed in is listed.
         assert_eq!(listed, ["pin", "remove"]);
     }
 
@@ -1404,6 +1447,9 @@ mod tests {
         assert!(apply(&mut s, &to("f3", None)).is_some());
         assert_eq!(ids(&s), ["f1", "f2", "f3"]);
         assert!(apply(&mut s, &to("gone", None)).is_none());
+        // Dropped where it stands.
+        assert!(apply(&mut s, &to("f1", Some("f1"))).is_none());
+        assert_eq!(ids(&s), ["f1", "f2", "f3"]);
     }
 
     #[test]
@@ -1440,6 +1486,18 @@ mod tests {
         // Out to the top again, last.
         assert!(apply(&mut s, &moved("t1", None, None)).is_some());
         assert_eq!(tree(&s), "top[] d[n[] in[]] t1");
+        // Dropped where it stands.
+        assert!(apply(&mut s, &moved("top", None, Some("top"))).is_none());
+        assert_eq!(tree(&s), "top[] d[n[] in[]] t1");
+        // Without a name, as the desktop names one.
+        let unnamed = Change::NewFolder {
+            space: "s".into(),
+            item: "u".into(),
+            title: " ".into(),
+            parent: None,
+        };
+        apply(&mut s, &unnamed);
+        assert_eq!(title_of(&s, "u"), Some("Untitled"));
     }
 
     #[test]

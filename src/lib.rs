@@ -258,8 +258,8 @@ pub fn move_favorite(
     change(&dir, edits::Change::MoveFavorite { item, before })
 }
 
-/// A new folder named `title`, last in the pinned tree of `space`, or last
-/// in its folder `parent`.
+/// A new folder named `title` ("Untitled" without one, as on a desktop),
+/// last in the pinned tree of `space`, or last in its folder `parent`.
 #[uniffi::export]
 pub fn new_folder(
     dir: String,
